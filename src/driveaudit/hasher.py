@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .config import FULL_CHUNK, PARTIAL_CHUNK, SMALL_FILE
@@ -147,5 +148,34 @@ def full_hash(path: str, expect: Stamp | None = None, root: str | Root | None = 
         if offset != st.st_size:
             raise FileChanged(f"short read ({offset} of {st.st_size} bytes): {path}")
         return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def stream_file(
+    path: str,
+    feed: Callable[[bytes], None],
+    expect: Stamp | None = None,
+    root: str | Root | None = None,
+) -> int:
+    """Read ``path`` once, passing each chunk to ``feed``; returns the bytes read.
+
+    The same safety checks as ``full_hash``: no symlinks beneath ``root``, regular files only,
+    ``FileChanged`` if size/mtime differ from ``expect`` or move while reading.
+    """
+    fd, st = _open_regular(path, root)
+    try:
+        _check(st, expect, path)
+        offset = 0
+        while True:
+            chunk = os.pread(fd, FULL_CHUNK, offset)
+            if not chunk:
+                break
+            feed(chunk)
+            offset += len(chunk)
+        _check(os.fstat(fd), Stamp(st.st_size, st.st_mtime_ns), path)
+        if offset != st.st_size:
+            raise FileChanged(f"short read ({offset} of {st.st_size} bytes): {path}")
+        return offset
     finally:
         os.close(fd)

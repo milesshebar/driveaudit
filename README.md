@@ -181,13 +181,14 @@ for the terminal to read removable volumes the first time.
 | `dedupe [--weak] [--format json]` | duplicate groups across and within drives, by evidence level |
 | `reconcile DRIVE [--against N] [--min-evidence probable] [--live] [--list KIND [-0]]` | what exists only on this drive |
 | `plan DRIVE... --dest DIR [--output plan.json] [--export-lists DIR]` | copy plan + rsync lists (never copies) |
+| `prove DRIVE --against LISTING [--part-size N] [--list unknown\|different\|match] [--format json]` | prove local files against the S3 ETags of an imported listing (see "ETag proof") |
 | `verify DRIVE [--deep]` | re-check a mounted drive against its catalog entry |
 | `verify-copy plan.json [--quick]` | check a finished copy against its plan |
 | `forget NAME` | drop a drive from the **catalog** (never touches the drive) |
 | `config` | show effective settings |
 
 Exit codes: `0` ok · `1` the check found something (`reconcile` not fully covered, `verify` /
-`verify-copy` differences, incomplete `catalog`) · `2` error · `130` interrupted.
+`verify-copy` differences, incomplete `catalog`, `prove` found a `different` file) · `2` error · `130` interrupted.
 
 ## Configuration
 
@@ -275,6 +276,7 @@ drive you are cataloging and silently exclude its files). The config in use is p
 | `verified` | same size **and** same full SHA-256 | yes (default) |
 | `probable` | same size and same partial hash: SHA-256 of the first 8 KiB + last 8 KiB (whole file if ≤ 16 KiB) | only with `--min-evidence probable` |
 | `name_size` | same size and same Unicode-normalized file name, no hashes | never |
+| `etag` | the local file's recomputed S3 ETag equals the ETag of a listed object (see "ETag proof"); never called `verified` | no (only where a command is told to accept it) |
 | none | everything else; a size match alone is never a match | never |
 
 If both files have a full hash and they differ, they are different, whatever else agrees.
@@ -311,6 +313,50 @@ fast on big drives, and why a drive you have not hashed shows `name_size` at bes
 - *Plans are checked, not trusted.* `plan` exits 1 if its inputs had blockers (incomplete drive, overlap)
   and `verify-copy` then cannot pass; it also checks the source's modification times and volume UUID
   against the plan, and that every copy is a regular file really under the destination folder.
+
+## ETag proof: local files against a bucket listing
+
+`driveaudit prove LOCAL --against LISTING` shows, without downloading anything, that local files match
+objects in an imported bucket listing. It recomputes each file's S3 ETag with `hashlib` and compares it
+with the listed one: the hex MD5 for a single-part object, or for a multipart object the MD5 of the
+concatenated part MD5s plus `-N`. A multipart ETag does not record the part size, so the candidates are
+inferred from the object size and `N` (common tool defaults such as 8 MiB, 16 MiB, 64 MiB and any
+power-of-two MiB, within S3's limits: parts of at least 5 MiB, at most 10,000); `--part-size BYTES` tries
+one more. Only files whose size equals a listed object's size and whose key or name matches are read, once each: every
+candidate layout and the file's SHA-256 are computed in that one read, and the SHA-256 is stored on the
+catalog row (only if size and mtime still match), so the file also gains a full hash. Proofs are stored
+and survive until the local file or the listed object changes.
+
+| result | meaning |
+|---|---|
+| `match` | the recomputed ETag equals the listed one: evidence level `etag` |
+| `unknown` | could not be decided: a multipart ETag that matches no guessed layout, no possible layout, or an ETag that is not an MD5 |
+| `different` | a plain 32-hex ETag that is not the file's MD5 |
+
+What `etag` evidence means, and does not:
+
+- It sits between `probable` and `verified` and is never called "verified": it covers every byte, but
+  it is MD5-based, and it describes the object **as of the listing**; the bucket may have changed since.
+  An archived object (Glacier, Deep Archive) cannot be re-read to check.
+- ETags of SSE-KMS and SSE-C objects are not MD5s of the content and will never match. A listing does
+  not say how an object was encrypted, so such an object can show up as `different` (single part) or
+  `unknown` (multipart). Treat `different` as "look at this one", not as proof the object is damaged.
+- A multipart mismatch under guessed layouts is `unknown`, never `different`: the upload may have used
+  a part size that is not a candidate.
+- Encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt and the
+  like) read as `unknown`: driveaudit cannot see inside them, so "no match" means unknown, not
+  "not offsite".
+- `rclone lsjson` reports no ETag. With `--hash` it reports an MD5 that S3 provides only for
+  single-part objects (or when rclone stored its own checksum at upload); otherwise it is empty. An
+  imported rclone listing therefore has an MD5 and no ETag. A file whose MD5 equals that value counts
+  as an `etag` match, labeled "MD5 reported by rclone" (stored in the ETag column); a mismatch is
+  `unknown`, never `different`.
+
+`prove` prints counts of match, unknown, different and skipped (no same-size object, changed since
+cataloged, unreadable), plus the bytes read. Exit `1` if any file is `different` (also printed on
+stderr), `0` otherwise: `unknown` is a normal outcome. The local drive must be mounted; the same
+root and volume checks as `hash` apply. `--list RESULT` prints the local path and object key of one
+group. `reconcile` and `plan` do not count `etag` evidence.
 
 ## Privacy
 

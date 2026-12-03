@@ -17,6 +17,7 @@ A small, dependency-free pipeline over one SQLite file.
 |---|---|
 | `walker.py` | Read-only depth-first walk. No symlink following, no crossing volumes, error list, `DriveGone` when the root disappears or changes device. |
 | `hasher.py` | Partial (head+tail 8 KiB) and full SHA-256 via `pread` on an `O_NOFOLLOW` fd; refuses a file whose size/mtime differ from what was cataloged (`FileChanged`). |
+| `etag.py` | `prove`: recompute S3 ETags (single-part MD5, multipart MD5-of-MD5s plus `-N`) and decide match / unknown / different. One sequential read per file feeds the whole-file MD5, every candidate part layout and SHA-256 together. Writes `etag_proofs`. |
 | `db.py` | Schema (`drives`, `files`, `walk_errors`), `user_version` check, small shared queries. |
 | `catalog.py` | Orchestrates a walk into the DB (generation sweep, truncation guard, name resolution) and the staged hashing. |
 | `listing.py` | Imports a user-made bucket listing: whole-file `json` parse of `aws s3api` and `rclone lsjson` output, completeness guards, one write transaction, bucket-and-prefix identity. Reads the file, never touches a bucket. |
@@ -104,11 +105,23 @@ Across several drives the partial stage must finish on every drive before any fu
 
 ## Evidence and coverage
 
-`matching.Evidence` is `NONE < NAME_SIZE < PROBABLE < ETAG < VERIFIED`. `ETAG` is reserved for a later
-step (a local file's recomputed S3 ETag equals a listed one); `compare()` and `ReferenceIndex` never produce it,
+`matching.Evidence` is `NONE < NAME_SIZE < PROBABLE < ETAG < VERIFIED`. `ETAG` is produced only by `prove`
+(stored in `etag_proofs`, read through `db.etag_proofs`); `compare()` and `ReferenceIndex` never produce it,
 so a listing match is `NAME_SIZE` at most. Nothing persists the numeric values; output uses the label. `reconcile` takes the best evidence of any
 reference file for each file on the drive and compares it with `--min-evidence` (default `verified`).
 `plan` copies everything below that bar, once per distinct (size, full hash) within a plan.
+
+## ETag proofs
+
+`etag.py` reads a local file once, through `hasher.stream_file` (O_NOFOLLOW, root/inode checks,
+`FileChanged` if size or mtime move). Each chunk feeds the SHA-256, the partial hash, the whole-file MD5
+(if a single-part ETag is among the targets) and one `_PartHasher` per candidate part size; candidates
+come from `candidate_part_sizes(size, N)`, so adding a layout costs MD5 time, not another read. Files
+with no same-size, same-key-or-name object, and objects whose ETag is not MD5-shaped, are not read.
+A proof row stores the local size and mtime; `db.etag_proofs` ignores it once either side moved. SHA-256
+and partial hash are stored on the `files` row only if size and mtime still match.
+`rclone lsjson` has no ETag: its `Hashes.MD5` (kept in `files.md5`, `etag` NULL) is compared as a
+whole-file MD5; a match is an `etag` proof, a mismatch `unknown`.
 
 ## Design choices worth knowing
 

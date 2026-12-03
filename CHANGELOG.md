@@ -12,7 +12,7 @@
 - A listing that cannot be trusted to be the whole bucket (unparseable file, leftover pagination token,
   keys outside the location, no objects, or under half the previous import) is stored as incomplete, keeps
   the earlier rows, and is a blocker in `reconcile`; it is never read as an empty bucket.
-- Matches against a listing are `name_size` only. New evidence level `etag` (between `probable` and
+- Matches against a listing are `name_size` only. Evidence level `etag` (between `probable` and
   `verified`) is reserved for later; nothing produces it yet.
 - `hash`, `verify`, `watch`, `reconcile --live`, overlap detection, `dedupe`, `plan`, `catalog`, `drives`
   and `mark` understand listings: listings are never hashed, verified or treated as mounted volumes;
@@ -21,6 +21,16 @@
   (`--dest s3://...`) and a listing as a source.
 - Docs: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read
   as unknown, since driveaudit cannot see inside them.
+
+### ETag proofs
+
+- `prove LOCAL --against LISTING`: recompute S3 ETags (single-part MD5, multipart MD5-of-part-MD5s plus
+  `-N` with the part size inferred from object size and part count, or `--part-size`) from local files
+  and compare them with an imported listing, without downloading anything. One read per file also yields
+  its SHA-256, stored as its full hash.
+- New evidence level `etag`, between `probable` and `verified`; results are `match`, `unknown` (multipart
+  mismatch under guessed layouts, non-MD5 ETags such as SSE-KMS) and `different` (plain MD5 mismatch).
+  Never labeled "verified". An rclone listing's reported MD5 is compared the same way (mismatch: unknown).
 
 ## 1.0.0
 

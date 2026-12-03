@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ from .dedupe import find_duplicates
 from .dedupe import render_json as dedupe_json
 from .dedupe import render_text as dedupe_text
 from .listing import FORMATS, import_listing, parse_time
+from .etag import prove_drive
 from .matching import Evidence
 from .plan import (
     build_plan,
@@ -173,6 +175,75 @@ def cmd_hash(args, s: Settings) -> int:
             )
             return 1
     return 0
+
+
+def cmd_prove(args, s: Settings) -> int:
+    with DB.connect(s.db) as conn:
+        row = DB.require_drive(conn, args.drive)
+        res = prove_drive(
+            conn,
+            args.drive,
+            args.mount or row["mount_path"],
+            args.against,
+            part_size=args.part_size,
+        )
+    shown = [i for i in res.items if i[0] == args.list] if args.list else []
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "local": args.drive,
+                    "listing": args.against,
+                    "match": res.counts["match"],
+                    "unknown": res.counts["unknown"],
+                    "different": res.counts["different"],
+                    "already_proven": res.cached,
+                    "no_same_size_object": res.no_object,
+                    "changed": res.changed,
+                    "unreadable": res.unreadable,
+                    "bytes_read": res.bytes_read,
+                    "stopped_early": res.stopped_early,
+                    "files": [
+                        {
+                            "result": r,
+                            "local": display_path(lr),
+                            "object": display_path(o),
+                            "part_size": ps,
+                        }
+                        for r, lr, o, ps in (shown if args.list else res.items)
+                    ],
+                },
+                indent=2,
+            )
+        )
+    else:
+        for _res, lr, o, _ in shown:
+            print(f"{display_path(lr)}\t{display_path(o)}")
+        if not args.list:
+            c = res.counts
+            print(
+                f"match {c['match']:,} · unknown {c['unknown']:,} · different {c['different']:,} "
+                f"· skipped {res.no_object + res.changed + res.unreadable:,} "
+                f"({res.no_object:,} no same-size object, {res.changed:,} changed, "
+                f"{res.unreadable:,} unreadable) · already proven {res.cached:,}"
+            )
+            print(f"read {fmt_bytes(res.bytes_read)} from {args.drive}; nothing was downloaded")
+            print(
+                "match = the file's recomputed S3 ETag equals the listed one (MD5-based, as of "
+                "the listing; evidence level `etag`, not `verified`).\n"
+                "unknown = could not be decided (guessed multipart layout, SSE-KMS/SSE-C or "
+                "other non-MD5 ETag): it does NOT mean the file is absent from the bucket."
+            )
+    if res.counts["different"]:
+        print(
+            f"DIFFERENT: {res.counts['different']:,} files have a plain-MD5 ETag that does not "
+            "match their content (the object differs, or it is SSE-KMS/SSE-C encrypted, whose "
+            "ETag is not an MD5). Use --list different.",
+            file=sys.stderr,
+        )
+    if res.stopped_early:
+        print("stopped early: the drive went away", file=sys.stderr)
+    return 1 if res.counts["different"] or res.stopped_early else 0
 
 
 def cmd_watch(args, s: Settings) -> int:
@@ -557,6 +628,26 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--export-lists", metavar="DIR", help="write rsync --files-from lists here")
     _output_args(pl)
     pl.set_defaults(func=cmd_plan)
+
+    pr = sub.add_parser(
+        "prove", help="prove local files against the S3 ETags of an imported bucket listing"
+    )
+    pr.add_argument("drive", help="mounted local drive (catalog name)")
+    pr.add_argument("--against", required=True, metavar="LISTING", help="imported listing")
+    pr.add_argument("--mount", help="where the drive is mounted now (default: as cataloged)")
+    pr.add_argument(
+        "--part-size",
+        type=int,
+        metavar="BYTES",
+        help="multipart part size to try instead of the inferred common ones",
+    )
+    pr.add_argument(
+        "--list",
+        choices=["unknown", "different", "match"],
+        help="print local path and object key of one group",
+    )
+    pr.add_argument("--format", choices=["text", "json"], default="text")
+    pr.set_defaults(func=cmd_prove)
 
     v = sub.add_parser("verify", help="re-check a mounted drive against the catalog")
     v.add_argument("drive")
