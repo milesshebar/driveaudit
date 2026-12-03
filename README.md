@@ -143,9 +143,9 @@ driveaudit import-listing listing.json --name example-archive --location s3://ex
   listing it says "needs a newer listing" and shows the listing's age. To refresh one, make a new listing
   and import it again under the same name.
 - **A listing that may not be the whole bucket is untrusted.** A file that does not parse, a leftover
-  `NextToken` / `NextContinuationToken` / `IsTruncated: true`, keys outside `--location`, a listing with no
+  `NextToken` / `NextContinuationToken` / `IsTruncated: true`, keys outside `--location` (use `--prefix photos/` with a trailing slash, or `--location s3://bucket`), a listing made with a delimiter (`CommonPrefixes`) or without `rclone lsjson -R`, a listing with no
   objects, or one with under half the objects of the previous import (like `catalog`, overridden with
-  `--allow-shrink`; an empty listing after a non-empty one is never accepted) is imported as **incomplete**
+  `--allow-shrink`; a listing with no objects is always incomplete, even the first one, and the way out for a bucket that really is empty is `forget`) is imported as **incomplete**
   and the previous rows are kept. Incomplete is a blocker in `reconcile` and shown as INCOMPLETE in `status`. A failed listing is
   never read as an empty bucket.
 - **Encrypted or opaque backup repositories read as unknown.** driveaudit cannot see inside restic, Borg,

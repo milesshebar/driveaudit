@@ -69,7 +69,7 @@ and makes the listing incomplete. Keys must lie under the `--location` prefix an
 Completeness: the listing is *incomplete and untrusted* (`walk_complete = 0`, reason in `notes`) when the
 file does not parse or does not match `--format`, a `NextToken` / `NextContinuationToken` or
 `IsTruncated: true` is left over, entries cannot be read, keys lie outside the location, there are no
-objects at all, or the object count is under `SHRINK_FLOOR` of the previous import (when that had at least
+objects at all (always incomplete, even on a first import; `forget` is the way out for a bucket that really is empty), `CommonPrefixes` (an `aws` listing made with a delimiter), rclone folder entries with nothing below the top level (not `-R`), or the object count is under `SHRINK_FLOOR` of the previous import (when that had at least
 `SHRINK_MIN_ROWS`; `--allow-shrink` overrides only this last rule). Rows are replaced only by a complete
 listing; an incomplete one keeps the earlier rows (and stores its own only when there were none). The whole
 import is one `BEGIN IMMEDIATE` transaction. An incomplete listing is a `BLOCKER` in `reconcile`.

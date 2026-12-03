@@ -163,6 +163,11 @@ def _parse_s3api(data: dict, prefix: str, out: Parsed) -> None:
             )
     if data.get("IsTruncated") is True:
         out.problems.append("the listing says IsTruncated: true: it is not the whole bucket")
+    if data.get("CommonPrefixes"):
+        out.problems.append(
+            "the listing has CommonPrefixes: it was made with a delimiter (not recursive), so "
+            "objects below those prefixes are missing. List without --delimiter"
+        )
     contents = data.get("Contents") or []
     if not isinstance(contents, list):
         out.problems.append("Contents is not a list")
@@ -211,8 +216,10 @@ def _parse_s3api(data: dict, prefix: str, out: Parsed) -> None:
         )
     if outside:
         out.problems.append(
-            f"{outside:,} keys are outside the location prefix; the --location does not match "
-            "this listing"
+            f"{outside:,} keys are outside the location prefix (or equal to it); the --location "
+            "does not match this listing. A prefix without a trailing slash also matches "
+            "sibling names (photos-old/...): list with --prefix photos/ or import with "
+            "--location s3://bucket"
         )
     if out.bad_entries:
         out.problems.append(f"{out.bad_entries:,} entries could not be read (missing Key or Size)")
@@ -220,12 +227,18 @@ def _parse_s3api(data: dict, prefix: str, out: Parsed) -> None:
 
 def _parse_rclone(data: list, out: Parsed) -> None:
     seen: dict[str, int] = {}
+    dirs: list[str] = []
+    nested = False  # any entry deeper than the top level proves the listing is recursive
     for e in data:
         try:
             if not isinstance(e, dict):
                 raise TypeError
             if e.get("IsDir") or e.get("IsBucket"):
                 out.dir_markers += 1
+                d = e.get("Path")
+                if isinstance(d, str) and d.strip("/"):
+                    dirs.append(d.strip("/"))
+                    nested = nested or "/" in d.strip("/")
                 continue
             rel, size = e["Path"], e["Size"]
             if not isinstance(rel, str) or isinstance(size, bool) or not isinstance(size, int):
@@ -241,6 +254,7 @@ def _parse_rclone(data: list, out: Parsed) -> None:
             else:
                 out.bad_entries += 1
             continue
+        nested = nested or "/" in rel.rstrip("/")
         mt = e.get("ModTime")
         mtime = parse_time(mt) if isinstance(mt, str) else None
         hashes = e.get("Hashes")
@@ -249,6 +263,13 @@ def _parse_rclone(data: list, out: Parsed) -> None:
         tier = e.get("Tier")
         tier = tier if isinstance(tier, str) and tier else None
         _add(out, Obj(rel, size, mtime if mtime is not None else 0, None, tier, md5), seen)
+    if dirs and not nested:
+        # a non-recursive listing shows folders and nothing below them; a recursive one shows
+        # entries below the top level (its empty folders are genuine empty-folder markers)
+        out.problems.append(
+            "the listing has folder entries and nothing below them: it looks non-recursive; "
+            "use `rclone lsjson -R`"
+        )
     if out.bad_entries:
         out.problems.append(f"{out.bad_entries:,} entries could not be read (missing Path or Size)")
 

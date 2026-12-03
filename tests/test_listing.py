@@ -164,6 +164,63 @@ def test_format_mismatch_and_foreign_prefix_are_refused_as_incomplete(conn, tmp_
     assert not res.complete and any("outside the location prefix" in w for w in res.warnings)
 
 
+def test_s3api_delimiter_listing_is_incomplete(conn, tmp_path):
+    f = write_s3(tmp_path / "l.json", many(3), CommonPrefixes=[{"Prefix": "photos/2020/"}])
+    res = imp(conn, f)
+    assert not res.complete and any("not recursive" in w for w in res.warnings)
+    assert imp(conn, write_s3(tmp_path / "ok.json", many(3), CommonPrefixes=[])).complete
+
+
+def _dir(path):
+    return {"Path": path, "Name": path.rsplit("/", 1)[-1], "Size": -1, "IsDir": True}
+
+
+def _file(path, size=5):
+    return {"Path": path, "Size": size, "IsDir": False, "ModTime": "2019-03-04T12:00:00Z"}
+
+
+def test_rclone_non_recursive_listing_is_incomplete(conn, tmp_path):
+    f = write_rclone(tmp_path / "r.json", [_dir("2019"), _dir("2020"), _file("top.jpg")])
+    res = imp(conn, f)
+    assert not res.complete and any("non-recursive" in w for w in res.warnings)
+
+
+def test_rclone_recursive_listing_with_dirs_and_empty_folders_is_complete(conn, tmp_path):
+    items = [
+        _dir("2019"),
+        _dir("2019/raw"),
+        _dir("empty"),  # a genuine empty folder marker in a recursive listing
+        _file("2019/a.jpg"),
+        _file("2019/raw/b.cr2"),
+        _file("top.jpg"),
+    ]
+    res = imp(conn, write_rclone(tmp_path / "r.json", items))
+    assert res.complete and res.files == 3
+    # only folders, but nested ones: still recursive
+    assert (
+        imp(
+            conn,
+            write_rclone(tmp_path / "r2.json", [_dir("a"), _dir("a/b")]),
+            name="x",
+            loc="s3://other",
+        ).complete
+        is False
+    )  # no objects
+    # no folders at all is fine
+    assert imp(
+        conn, write_rclone(tmp_path / "r3.json", [_file("a.jpg")]), name="y", loc="s3://y"
+    ).complete
+
+
+def test_prefix_without_slash_message_has_the_hint(conn, tmp_path):
+    f = write_s3(tmp_path / "l.json", [*many(2), s3obj("photos-old/x.jpg", 5), s3obj("photos", 3)])
+    res = imp(conn, f)
+    assert not res.complete
+    msg = " ".join(res.warnings)
+    assert "--prefix photos/" in msg and "--location s3://bucket" in msg
+    assert "or equal to it" in msg
+
+
 def test_empty_listing_is_never_an_empty_bucket(conn, tmp_path):
     f = write_s3(tmp_path / "l.json", [])
     assert not imp(conn, f).complete
