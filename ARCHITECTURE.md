@@ -3,7 +3,7 @@
 A small, dependency-free pipeline over one SQLite file.
 
 ```
- mounted drive ──► walker ──► catalog (SQLite) ──► matching ──► dedupe / reconcile / plan
+ mounted drive ──► walker ──► catalog (SQLite) ──► matching ──► dedupe / reconcile / plan / upload
         │                         ▲                                      │
         └──► hasher ──────────────┘                                      ▼
                                                            verify (catalog vs disk), verify-copy
@@ -25,6 +25,7 @@ A small, dependency-free pipeline over one SQLite file.
 | `watch.py` | Polling loop; baseline/settle/replug logic. All system access is injected, so tests need no mounts. |
 | `matching.py` | The one definition of "same file": `Evidence` levels, `compare()`, and `ReferenceIndex` (an O(1) lookup that is tested to agree with `compare()` exhaustively). |
 | `offsite.py` | The "what still needs offsite" report: source files vs the targets carrying the offsite role (drives and bucket listings), three answers, storage-class and blocker/warning handling. Reuses `ReferenceIndex` and `reconcile`'s warning helpers. |
+| `upload.py` | Bucket destinations: `build_bucket_plan` (the plan selection plus object keys, names the tools cannot carry, conflicts with an imported destination listing), NUL / rclone / JSON upload lists, and `verify_upload` against a fresh listing (with `--prove`, through `etag.prove_drive` on explicit pairs). Never uploads. |
 | `dedupe.py` / `reconcile.py` / `plan.py` / `verify.py` | The reports. They only read the catalog (and, for `--live`, `verify`, `verify-copy`, stat/read the drives). |
 | `cli.py` | argparse front end, output-path guards, exit codes. |
 | `config.py` / `util.py` | Settings resolution; path codec, NFC names, safe-path helpers. |
@@ -90,7 +91,8 @@ through `realpath`, and never against a local drive.
 | `reconcile` | as before | usable as subject or reference (`name_size` only); incomplete is a blocker; `--live` reports "needs a newer listing" with its age instead of stat'ing |
 | overlap checks | mount path via `realpath` / volume UUID | bucket and prefix nesting, listings only against listings |
 | `dedupe` | hashed groups | never in hashed groups; name+size hints marked; no "mount and hash" advice for them |
-| `plan` | source | refused as a source; `--dest` with a URL scheme (`s3://...`) refused |
+| `plan` | source | refused as a source; as `--dest-listing`, the keys already in a bucket destination |
+| `verify-upload` | refused | the fresh listing the upload is checked against (must postdate the plan) |
 | `drives` / `status` | as before | kind, location, listing age, format, completeness |
 | `mark`, `forget` | work | work (`forget` touches the catalog only) |
 
@@ -122,6 +124,24 @@ objects prefers a readable copy at the same level; etag proofs lift anything bel
 yields `name_size` at best until an etag proof exists. Incomplete listings and catalogs are blockers.
 
 `plan` copies everything below that bar, once per distinct (size, full hash) within a plan.
+
+## Upload plans
+
+`plan --dest s3://...` goes to `upload.build_bucket_plan`, which shares `plan.select_ops` (the selection)
+and `plan.finish` (blocker header) with the folder plan and adds, per op, `key`
+(`PREFIX/<safe drive name>/<rel>`), `upload` (`upload`, `present`, `conflict`, `unsupported`) and `note`.
+Only `upload` ops reach the lists. Keys already in the bucket come from an imported listing whose location
+contains the destination (`db.location_contains`, string compare); a key is looked up as the listing's
+`rel_path` after removing the listing's prefix. Plan files: version 1 is the unchanged folder plan; a
+bucket plan is version 2 with `dest_kind: "bucket"` and the extra op fields, so 1.0.0 refuses it and
+`verify-copy` refuses it by kind.
+
+`verify_upload` looks every planned key up in the fresh listing and classifies it (missing, size mismatch,
+then etag / etag_different / size_only from `db.valid_etag_proofs`, which returns every still-valid proof
+row whatever its result; `db.etag_proofs` is its `match` subset). A proof counts only for that file at
+that key and only if its local size and mtime equal the planned ones. `--prove` builds explicit
+(local row, [(object row, same key)]) pairs for present, same-size objects and hands them to
+`etag.prove_drive(pairs=...)`, so the read, the guards and the stored proofs are exactly `prove`'s.
 
 ## ETag proofs
 

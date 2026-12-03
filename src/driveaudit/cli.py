@@ -35,6 +35,14 @@ from .plan import render_text as plan_text
 from .reconcile import reconcile
 from .reconcile import render_json as reconcile_json
 from .reconcile import render_text as reconcile_text
+from .upload import (
+    build_bucket_plan,
+    render_plan_text,
+    render_verify_json,
+    render_verify_text,
+    verify_upload,
+    write_upload_lists,
+)
 from .util import db_to_path, display_path, fmt_bytes, is_within, printable, write_private
 from .verify import render_text as verify_text
 from .verify import verify_drive
@@ -426,9 +434,51 @@ def cmd_offsite(args, s: Settings) -> int:
     return 0 if res.all_proven else 1
 
 
+def _check_lists_dir(conn, lists_dir: str) -> None:
+    for root in _protected(conn):
+        if is_within(Path(lists_dir).expanduser(), root):
+            raise ValueError(f"refusing to write inside a cataloged drive: {lists_dir}")
+
+
+def _cmd_plan_bucket(args, s: Settings, conn, refs: list[str]):
+    plan = build_bucket_plan(
+        conn,
+        args.drive,
+        refs,
+        args.dest,
+        min_evidence=_BARS[args.min_evidence],
+        dest_listing=args.dest_listing,
+        storage_class=args.storage_class,
+    )
+    lists = None
+    if args.export_lists:
+        _check_lists_dir(conn, args.export_lists)
+        lists = write_upload_lists(plan, args.export_lists)
+    print(render_plan_text(plan, lists, args.rclone_remote or "REMOTE"))
+    return plan
+
+
 def cmd_plan(args, s: Settings) -> int:
+    bucket = args.dest.startswith("s3://")
+    if not bucket:
+        for flag in ("dest_listing", "storage_class", "rclone_remote"):
+            if getattr(args, flag):
+                raise DB.CatalogError(
+                    f"--{flag.replace('_', '-')} applies only to a bucket destination (s3://...)"
+                )
     with DB.connect(s.db) as conn:
         refs = _refs(conn, s, args.against)
+        if bucket:
+            plan = _cmd_plan_bucket(args, s, conn, refs)
+            if args.output:
+                path = write_private(
+                    args.output,
+                    plan_to_json(plan) + "\n",
+                    force=args.force,
+                    protected_roots=_protected(conn),
+                )
+                print(f"\nwrote plan {path}")
+            return 1 if plan.blockers else 0
         plan = build_plan(
             conn,
             args.drive,
@@ -438,10 +488,7 @@ def cmd_plan(args, s: Settings) -> int:
         )
         lists = {}
         if args.export_lists:
-            lists_dir = Path(args.export_lists).expanduser()
-            for root in _protected(conn):
-                if is_within(lists_dir, root):
-                    raise ValueError(f"refusing to write inside a cataloged drive: {lists_dir}")
+            _check_lists_dir(conn, args.export_lists)
             paths = write_file_lists(plan, args.export_lists)
             lists = {p.stem: p for p in paths}
             # drive names map 1:1 to stems except where sanitized; look up by sanitized name
@@ -481,6 +528,30 @@ def cmd_verify_copy(args, s: Settings) -> int:
     res = verify_copy(plan, source_overrides=overrides, quick=args.quick)
     print(render_copy_text(res, quick=args.quick))
     return 0 if res.passed else 1
+
+
+def cmd_verify_upload(args, s: Settings) -> int:
+    plan = plan_from_json(Path(args.plan).read_text(encoding="utf-8"))
+    mounts = {}
+    for item in args.source or []:
+        name, sep, path = item.partition("=")
+        if not sep:
+            raise DB.CatalogError("--source expects DRIVE=PATH")
+        mounts[name] = path
+    with DB.connect(s.db) as conn:
+        res = verify_upload(
+            conn,
+            plan,
+            args.against,
+            prove=args.prove,
+            mounts=mounts,
+            storage_class=args.storage_class,
+            part_size=args.part_size,
+            log=lambda m: print(m, file=sys.stderr),
+        )
+    render = render_verify_json if args.format == "json" else render_verify_text
+    print(render(res, require_etag=args.require_etag))
+    return 0 if res.passed(require_etag=args.require_etag) else 1
 
 
 def cmd_forget(args, s: Settings) -> int:
@@ -708,11 +779,29 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plan", help="plan the copy that consolidates drives onto a destination")
     pl.add_argument("drive", nargs="+")
     pl.add_argument(
-        "--dest", required=True, help="destination folder (layout: DEST/<drive>/<path>)"
+        "--dest",
+        required=True,
+        help="destination folder, or s3://BUCKET[/PREFIX] for upload lists "
+        "(layout: DEST/<drive>/<path>)",
     )
     pl.add_argument("--against", action="append", metavar="NAME")
     pl.add_argument("--min-evidence", choices=["verified", "etag", "probable"], default="verified")
-    pl.add_argument("--export-lists", metavar="DIR", help="write rsync --files-from lists here")
+    pl.add_argument(
+        "--export-lists",
+        metavar="DIR",
+        help="write the lists here: rsync --files-from lists, or for a bucket NUL, rclone and "
+        "JSON upload lists",
+    )
+    pl.add_argument(
+        "--dest-listing",
+        metavar="LISTING",
+        help="bucket: imported listing of the destination, to find keys already taken "
+        "(default: the one listing that covers it, if any)",
+    )
+    pl.add_argument("--storage-class", metavar="CLASS", help="bucket: storage class to upload with")
+    pl.add_argument(
+        "--rclone-remote", metavar="NAME", help="bucket: rclone remote name in the printed command"
+    )
     _output_args(pl)
     pl.set_defaults(func=cmd_plan)
 
@@ -753,6 +842,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vc.add_argument("--quick", action="store_true", help="compare sizes only")
     vc.set_defaults(func=cmd_verify_copy)
+
+    vu = sub.add_parser(
+        "verify-upload",
+        help="check a bucket upload against its plan, using a fresh imported listing",
+    )
+    vu.add_argument("plan", help="bucket plan JSON written by `plan --dest s3://... --output`")
+    vu.add_argument(
+        "--against",
+        required=True,
+        metavar="LISTING",
+        help="listing of the bucket imported after the upload",
+    )
+    vu.add_argument(
+        "--prove",
+        action="store_true",
+        help="read the source files (mounted) to recompute and store ETag proofs first",
+    )
+    vu.add_argument(
+        "--source", action="append", metavar="DRIVE=PATH", help="source drive's current mount point"
+    )
+    vu.add_argument("--part-size", type=int, metavar="BYTES", help="with --prove: as for `prove`")
+    vu.add_argument(
+        "--storage-class", metavar="CLASS", help="expected storage class (default: the plan's)"
+    )
+    vu.add_argument(
+        "--require-etag",
+        action="store_true",
+        help="fail unless every file is ETag-proven (size-only does not pass)",
+    )
+    vu.add_argument("--format", choices=["text", "json"], default="text")
+    vu.set_defaults(func=cmd_verify_upload)
 
     f = sub.add_parser("forget", help="remove a drive from the catalog (never touches the drive)")
     f.add_argument("drive")

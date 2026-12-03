@@ -2,7 +2,8 @@
 
 driveaudit never copies files itself. ``build_plan`` writes down what should be copied (every
 file that is not already covered on the reference), ready for rsync; ``verify_copy`` then
-checks, byte for byte, that the destination really holds each file.
+checks, byte for byte, that the destination really holds each file. Bucket destinations
+(``s3://``) are planned and checked in ``upload.py`` from the same selection.
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ from .reconcile import reconcile
 from .util import db_to_path, display_path, fmt_bytes, is_safe_rel, is_within, printable
 from .volumes import volume_uuid
 
-PLAN_VERSION = 1
+PLAN_VERSION = 1  # folder destination
+BUCKET_PLAN_VERSION = 2  # bucket destination (refused by 1.0.0, which would misread it)
 
 
 @dataclass
@@ -34,6 +36,9 @@ class PlanOp:
     full_hash: str | None
     reason: str  # only-here | unconfirmed
     mtime_ns: int | None = None
+    key: str | None = None  # bucket plans: full object key (bucket-relative)
+    upload: str | None = None  # bucket plans: upload | present | conflict | unsupported
+    note: str | None = None  # bucket plans: why an op is present, a conflict or unsupported
 
 
 @dataclass
@@ -47,6 +52,10 @@ class Plan:
     covered_by_plan: int = 0
     warnings: list[str] = field(default_factory=list)
     dest_free: int | None = None
+    dest_kind: str = "dir"  # dir | bucket
+    storage_class: str | None = None  # bucket plans: requested storage class, if any
+    dest_listing: str | None = None  # bucket plans: listing used to find existing objects
+    dest_listing_time: float | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -88,18 +97,13 @@ def build_plan(
     """
     if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", dest):
         raise DB.CatalogError(
-            f"the destination {dest} is a URL: bucket destinations are not supported, and "
-            "driveaudit never writes to a bucket. Give a local folder"
+            f"the destination {dest} is a URL. A bucket destination (s3://...) gets upload lists "
+            "for another tool (upload.build_bucket_plan); any other scheme is not supported"
         )
     dest = os.path.abspath(os.path.expanduser(dest))
+    check_sources(conn, drives)
     for name in drives:
-        row = DB.require_drive(conn, name)
-        if DB.is_listing(row):
-            raise DB.CatalogError(
-                f"'{name}' is a bucket listing and cannot be a plan source: driveaudit does not "
-                "copy out of buckets. Plan from a mounted drive"
-            )
-        mount = row["mount_path"]
+        mount = DB.require_drive(conn, name)["mount_path"]
         if is_within(dest, mount):
             raise DB.CatalogError(
                 f"the destination {dest} is inside the source drive '{name}' ({mount}); "
@@ -112,6 +116,33 @@ def build_plan(
         ops=[],
         dest_free=dest_free if dest_free is not None else dest_free_bytes(dest),
     )
+    select_ops(conn, plan, drives, references, min_evidence)
+    if plan.fits is False:
+        plan.warnings.append(
+            f"destination has {fmt_bytes(plan.dest_free or 0)} free but the plan needs "
+            f"{fmt_bytes(plan.total_bytes)}"
+        )
+    return finish(plan)
+
+
+def check_sources(conn: sqlite3.Connection, drives: list[str]) -> None:
+    for name in drives:
+        if DB.is_listing(DB.require_drive(conn, name)):
+            raise DB.CatalogError(
+                f"'{name}' is a bucket listing and cannot be a plan source: driveaudit does not "
+                "copy out of buckets. Plan from a mounted drive"
+            )
+
+
+def select_ops(
+    conn: sqlite3.Connection,
+    plan: Plan,
+    drives: list[str],
+    references: list[str],
+    min_evidence: Evidence,
+) -> None:
+    """Fill ``plan`` with every file of ``drives`` the references do not cover at
+    ``min_evidence``, once per distinct (size, full hash), and the sources' blockers."""
     planned: dict[tuple[int, str], str] = {}  # (size, full hash) -> "drive:rel"
     for name in drives:
         res = reconcile(conn, name, references, min_evidence=min_evidence)
@@ -140,21 +171,20 @@ def build_plan(
                     mtime_ns=f.mtime_ns,
                 )
             )
+
+
+def finish(plan: Plan) -> Plan:
     if plan.blockers:
         plan.warnings.insert(
             0, "BLOCKERS above: do not retire a source drive on the strength of this plan"
-        )
-    if plan.fits is False:
-        plan.warnings.append(
-            f"destination has {fmt_bytes(plan.dest_free or 0)} free but the plan needs "
-            f"{fmt_bytes(plan.total_bytes)}"
         )
     return plan
 
 
 def plan_to_json(plan: Plan) -> str:
+    bucket = plan.dest_kind == "bucket"
     data = {
-        "version": PLAN_VERSION,
+        "version": BUCKET_PLAN_VERSION if bucket else PLAN_VERSION,
         "created": plan.created,
         "dest": plan.dest,
         "layout": "<dest>/<drive name>/<relative path>",
@@ -175,14 +205,25 @@ def plan_to_json(plan: Plan) -> str:
             for o in plan.ops
         ],
     }
+    if bucket:
+        data["dest_kind"] = "bucket"
+        data["storage_class"] = plan.storage_class
+        data["dest_listing"] = plan.dest_listing
+        data["dest_listing_time"] = plan.dest_listing_time
+        for d, o in zip(data["ops"], plan.ops, strict=True):
+            d.update(key=o.key, upload=o.upload, note=o.note)
     return json.dumps(data, indent=2)  # ASCII-escaped: undecodable name bytes round-trip
 
 
 def plan_from_json(text: str) -> Plan:
     try:
         data = json.loads(text)
-        if data.get("version") != PLAN_VERSION:
+        version = data.get("version")
+        if version not in (PLAN_VERSION, BUCKET_PLAN_VERSION):
             raise DB.CatalogError("unsupported plan file version")
+        bucket = version == BUCKET_PLAN_VERSION
+        if bucket != (data.get("dest_kind", "dir") == "bucket"):
+            raise ValueError("dest_kind does not match the version")
         if not isinstance(data["dest"], str) or not isinstance(data["sources"], dict):
             raise TypeError("dest/sources")
         ops = []
@@ -195,6 +236,12 @@ def plan_from_json(text: str) -> Plan:
                 and isinstance(o.get("mtime_ns"), int | type(None))
             ):
                 raise TypeError("op")
+            if bucket and not (
+                isinstance(o["key"], str)
+                and o["upload"] in ("upload", "present", "conflict", "unsupported")
+                and isinstance(o.get("note"), str | type(None))
+            ):
+                raise TypeError("bucket op")
             ops.append(
                 PlanOp(
                     o["drive"],
@@ -203,6 +250,9 @@ def plan_from_json(text: str) -> Plan:
                     o.get("full_hash"),
                     o.get("reason", ""),
                     o.get("mtime_ns"),
+                    key=o["key"] if bucket else None,
+                    upload=o["upload"] if bucket else None,
+                    note=o.get("note") if bucket else None,
                 )
             )
         return Plan(
@@ -214,6 +264,10 @@ def plan_from_json(text: str) -> Plan:
             covered_by_reference=int(data.get("covered_by_reference", 0)),
             covered_by_plan=int(data.get("covered_by_plan", 0)),
             warnings=[str(w) for w in data.get("warnings", [])],
+            dest_kind="bucket" if bucket else "dir",
+            storage_class=data.get("storage_class") if bucket else None,
+            dest_listing=data.get("dest_listing") if bucket else None,
+            dest_listing_time=data.get("dest_listing_time") if bucket else None,
         )
     except (KeyError, TypeError, ValueError, AttributeError) as e:
         raise DB.CatalogError(f"not a valid driveaudit plan file ({type(e).__name__}: {e})") from e
@@ -224,24 +278,34 @@ def safe_dir_name(name: str) -> str:
     return name.replace("/", "_").replace("\\", "_").lstrip(".") or "drive"
 
 
-def write_file_lists(plan: Plan, out_dir: str | Path) -> list[Path]:
-    """One NUL-separated rsync ``--files-from`` list per source drive. Never overwrites."""
+def list_dir(out_dir: str | Path) -> Path:
+    """The folder lists are written to: created private, never reached through a symlink."""
     out = Path(out_dir).expanduser()
     if out.is_symlink():
         raise ValueError(f"refusing to write lists through a symlinked directory: {out}")
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return out
+
+
+def write_new(path: Path, data: bytes) -> Path:
+    """Write a new 0600 file. O_EXCL and O_NOFOLLOW: never clobber an earlier list or a symlink."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
+
+
+def write_file_lists(plan: Plan, out_dir: str | Path) -> list[Path]:
+    """One NUL-separated rsync ``--files-from`` list per source drive. Never overwrites."""
+    out = list_dir(out_dir)
     created = []
     for drive in plan.sources:
         rels = [o.rel for o in plan.ops if o.drive == drive]
         if not rels:
             continue
-        path = out / f"{safe_dir_name(drive)}.files0"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags, 0o600)
-        with os.fdopen(fd, "wb") as f:  # O_EXCL: never clobber an earlier list or a symlink
-            for rel in rels:
-                f.write(os.fsencode(rel) + b"\0")
-        created.append(path)
+        data = b"".join(os.fsencode(rel) + b"\0" for rel in rels)
+        created.append(write_new(out / f"{safe_dir_name(drive)}.files0", data))
     return created
 
 
@@ -329,6 +393,11 @@ def verify_copy(
     Paths from the plan file are validated; a destination reached through a symlink, or
     sitting inside a source drive, never counts; a plan that carried blockers cannot pass.
     """
+    if plan.dest_kind == "bucket":
+        raise DB.CatalogError(
+            "this plan's destination is a bucket: check the upload with `verify-upload PLAN "
+            "--against LISTING` after importing a fresh listing"
+        )
     res = CopyVerification()
     overrides = source_overrides or {}
     dest_real = os.path.realpath(plan.dest)

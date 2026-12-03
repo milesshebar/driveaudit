@@ -12,7 +12,7 @@ You have a shelf of old drives and a NAS, and you want to know which of those dr
 - **Reconciles** any drive against a source of truth such as your NAS, with evidence tiers: `verified` (full SHA-256), `probable` (first + last 8 KiB only) or `name_size` (a hint). Only `verified` counts as covered unless you say otherwise.
 - **Answers "what still needs offsite?"** Give a drive or an imported bucket listing the offsite role, and `offsite` tells you, for every file on the source of truth, whether it is proven offsite, only listed offsite, or not offsite at all.
 - **Finds duplicates** across all cataloged drives.
-- **Plans copies** for what exists only on the old drive (writes rsync lists; you run the copy), then **verifies** the finished copy, and re-checks a drive against its catalog entry before you trust it.
+- **Plans copies** for what exists only on the old drive (writes rsync lists; you run the copy), then **verifies** the finished copy, and re-checks a drive against its catalog entry before you trust it. For a bucket it writes upload lists for rclone or your own tool and checks the upload against a fresh listing afterward; it never uploads anything itself.
 - **Imports bucket listings** (a file you made with `aws s3api` or `rclone`) so a bucket can sit in the catalog beside your drives as a read-only entry. It never contacts a bucket.
 - **Never deletes.** It never deletes, moves, renames or writes to a drive, and has no delete command. Python 3.11+ standard library only; macOS and Linux (not tested on Windows).
 
@@ -139,8 +139,8 @@ driveaudit import-listing listing.json --name example-archive --location s3://ex
   the MD5 hash and tier (`rclone`; rclone reports no ETag). Folder placeholders (keys ending in `/`, size 0)
   and rclone directory entries are skipped, not counted as files.
 - **Matches against a listing are `name_size` only**: a listing has no content hashes, so it can hint that
-  a file is in the bucket but cannot make it `verified`. `hash`, `verify` and `plan` do not work on
-  listings (there is nothing to mount, read or copy); `reconcile --live` cannot stat a bucket, so for a
+  a file is in the bucket but cannot make it `verified`. `hash` and `verify` do not work on
+  listings and a listing cannot be a `plan` source (there is nothing to mount, read or copy); `reconcile --live` cannot stat a bucket, so for a
   listing it says "needs a newer listing" and shows the listing's age. To refresh one, make a new listing
   and import it again under the same name.
 - **A listing that may not be the whole bucket is untrusted.** A file that does not parse, a leftover
@@ -183,14 +183,16 @@ for the terminal to read removable volumes the first time.
 | `dedupe [--weak] [--format json]` | duplicate groups across and within drives, by evidence level |
 | `reconcile DRIVE [--against N] [--min-evidence etag\|probable] [--live] [--list KIND [-0]]` | what exists only on this drive |
 | `plan DRIVE... --dest DIR [--min-evidence etag\|probable] [--output plan.json] [--export-lists DIR]` | copy plan + rsync lists (never copies) |
+| `plan DRIVE... --dest s3://BUCKET[/PREFIX] [--dest-listing L] [--storage-class C] [--rclone-remote R] [--output plan.json] [--export-lists DIR]` | upload plan + NUL, rclone and JSON lists (never uploads; see "Uploading to a bucket") |
 | `prove DRIVE --against LISTING [--part-size N] [--list unknown\|different\|match] [--format json]` | prove local files against the S3 ETags of an imported listing (see "ETag proof") |
 | `verify DRIVE [--deep]` | re-check a mounted drive against its catalog entry |
 | `verify-copy plan.json [--quick]` | check a finished copy against its plan |
+| `verify-upload plan.json --against LISTING [--prove] [--require-etag] [--storage-class C] [--format json]` | check an upload against its plan, using a listing imported after the upload |
 | `forget NAME` | drop a drive from the **catalog** (never touches the drive) |
 | `config` | show effective settings |
 
 Exit codes: `0` ok · `1` the check found something (`reconcile` not fully covered, `offsite` anything not
-proven offsite, `verify` / `verify-copy` differences, incomplete `catalog`, `prove` found a `different`
+proven offsite, `verify` / `verify-copy` / `verify-upload` differences, incomplete `catalog`, `prove` found a `different`
 file) · `2` error · `130` interrupted.
 
 ## Offsite: what still needs offsite?
@@ -416,9 +418,81 @@ root and volume checks as `hash` apply. `--list RESULT` prints the local path an
 group. `offsite` counts `etag` evidence as proven (labeled `etag`); `reconcile` and `plan` count it only
 with `--min-evidence etag`.
 
+## Uploading to a bucket
+
+driveaudit still never uploads. `plan --dest s3://BUCKET[/PREFIX]` writes down what should go to the
+bucket, you (or rclone, or your own script) upload it, and `verify-upload` checks a fresh listing of the
+bucket against the plan afterward.
+
+```sh
+aws s3api list-objects-v2 --bucket example-bucket --output json > before.json   # optional, see conflicts
+driveaudit import-listing before.json --name example-bucket --location s3://example-bucket
+driveaudit plan old --dest s3://example-bucket/rescued --storage-class DEEP_ARCHIVE \
+    --export-lists lists/ --output plan.json
+#    ...run the rclone command it prints (add --dry-run first), or upload from lists/upload.json...
+aws s3api list-objects-v2 --bucket example-bucket --output json > after.json
+driveaudit import-listing after.json --name example-bucket --location s3://example-bucket   # refresh it
+driveaudit verify-upload plan.json --against example-bucket --prove
+```
+
+**The plan.** The selection is the same as a folder plan's: every file the references do not cover at
+`--min-evidence`, once per distinct content. Each file gets the key `PREFIX/<drive name>/<relative path>`.
+`--export-lists DIR` writes, for every source drive, `<drive>.files0` (NUL-separated paths, for `xargs -0`)
+and `<drive>.rclone-files` (one path per line, for `rclone copy --files-from-raw`), plus one `upload.json`
+with the source path, key, size, mtime and SHA-256 (when known) of every object. Lists are new 0600 files and
+are never overwritten. The printed `rclone copy` command uses `--ignore-existing`, so it never replaces an
+object that is already there; `--rclone-remote NAME` puts your remote's name in it (default `REMOTE`), and
+`--storage-class` adds `--s3-storage-class`. The plan prints the object count, the bytes and the number of
+small objects (under 128 KiB): some storage classes bill a minimum size or add overhead per object, so many
+small objects can cost more than their bytes suggest.
+
+**Left out of the lists, and named.** A file is left out, with the reason, when:
+
+- its name cannot be carried: not valid UTF-8 (an S3 key must be), a line break (the rclone list holds one
+  name per line), another control character (S3 lists these as needing special handling), or a key longer
+  than 1,024 bytes;
+- its key is taken: the destination listing has an object at that key with a **different size** (a
+  conflict: never overwritten), or another file in the plan maps to the same key.
+
+An object at the key with the **same size** is not uploaded again; `verify-upload` still checks it. Keys
+already in the bucket are known only from an imported listing that covers the destination
+(`--dest-listing NAME`, or the one listing that covers it). Without one the plan says that conflicts are
+unknown; `--ignore-existing` still keeps rclone from overwriting, and `verify-upload` reports any key that
+was taken by something else. An incomplete destination listing is a blocker.
+
+**`verify-upload`** needs a listing taken after the plan was made (an older one, or an incomplete one, is a
+blocker) whose location covers the destination. For each planned file it reports one of:
+
+| result | meaning |
+|---|---|
+| `etag` | the object is at its planned key with the planned size, and a valid etag proof says the source file's recomputed S3 ETag equals the listed one |
+| `size_only` | the object is there with the planned size; nothing confirms the content (labeled "size only" in the result) |
+| `missing` | no object at the planned key |
+| `size_mismatch` | an object of another size is at the key |
+| `etag_different` | a plain-MD5 ETag at the key differs from the source file's MD5 (a bad upload, a changed source, or SSE-KMS/SSE-C) |
+| `not_uploaded` | the plan left it out of the lists (a conflict or a name the tools cannot carry) |
+
+and, when a storage class is expected (the plan's `--storage-class`, or `verify-upload --storage-class`),
+counts every object listed with another class as a wrong storage class. Objects whose listing has no
+storage class are counted and not checked.
+
+`--prove` reads the source files (they must be mounted; `--source DRIVE=PATH` if they moved) and
+recomputes their ETags against exactly the planned keys, using the same code and rules as `prove`, and
+stores the proofs, so a later run without `--prove` still sees them. A proof counts only while the source
+file has the size and mtime it was planned with and the listed object is unchanged. Without `--prove`,
+proofs already made with `prove` against this listing count.
+
+Exit code `0` when every planned file is there with the right size and class and nothing is missing,
+mismatched, different or left out; the result then says `PASS (size only for N files)` when some are not
+ETag-proven. `--require-etag` makes size-only files fail too. Otherwise `1`.
+
+**What an ETag match proves.** It proves the transfer: the object holds the bytes the source file had when
+it was read. It does not prove the source file was good to begin with (a file that was already damaged
+uploads, and proves, just as well), and like every listing it describes the bucket as of the listing.
+
 ## Privacy
 
-The catalog, plan files and rsync lists contain **every file path on your drives**. They are created
+The catalog, plan files and rsync and upload lists contain **every file path on your drives**. They are created
 new files created readable by you only (0600). A catalog folder that driveaudit has to create is 0700. Folders
 that already exist (a catalog folder you made, a `--export-lists` folder, a plan's parent) keep whatever
 permissions they have, and so does an existing catalog file, so check them. Do not post or share them. `forget` removes a drive from

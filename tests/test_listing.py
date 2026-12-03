@@ -460,10 +460,10 @@ def test_hash_candidates_ignore_collisions_with_listing_objects(conn, tmp_path, 
     assert pending_counts(conn, "usb") == (0, 0)
 
 
-def test_plan_rejects_bucket_destination_and_listing_source(conn, tmp_path, cat):
+def test_folder_plan_rejects_url_destination_and_listing_source(conn, tmp_path, cat):
     _local_and_listing(conn, tmp_path, cat)
     for dest in ("s3://example-bucket/backup", "S3://example-bucket", "gs://x/y"):
-        with pytest.raises(DB.CatalogError, match="bucket destinations are not supported"):
+        with pytest.raises(DB.CatalogError, match="is a URL"):
             build_plan(conn, ["usb"], ["bkt"], dest)
     assert not (tmp_path / "s3:").exists()
     with pytest.raises(DB.CatalogError, match="bucket listing"):
@@ -494,7 +494,7 @@ def test_cli_import_status_mark_plan_and_forget(tmp_path, monkeypatch, capsys):
     code, _, err = run(capsys, "plan", "bkt", "--dest", str(tmp_path / "d"), "--against", "bkt")
     assert code == 2 and "bucket listing" in err
     code, _, err = run(capsys, "plan", "bkt", "--dest", "s3://example-bucket/x")
-    assert code == 2 and "bucket destinations" in err
+    assert code == 2 and "bucket listing" in err  # a listing is never a source, to a bucket either
     bad = tmp_path / "bad.json"
     bad.write_text("{oops")
     code, out, err = run(capsys, "import-listing", str(bad), "--name", "bkt", "--location", LOC)
