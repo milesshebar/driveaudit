@@ -399,7 +399,8 @@ def test_end_to_end_with_imported_listing(tmp_path, monkeypatch, capsys):
     data = json.loads(out)
     assert code == 1 and data["answers"]["unproven"]["files"] == 1  # a.jpg: name+size only
     assert data["answers"]["missing"]["files"] == 1  # b.jpg
-    assert data["archive"]["files"] == 1  # the only listed copy is in GLACIER
+    assert data["archive"]["files"] == 0  # unproven, so not counted as offsite
+    assert data["archive"]["unproven_files"] == 1  # but its only listed copy is in GLACIER
     assert data["targets"]["bkt"]["kind"] == "listing"
 
 
@@ -501,3 +502,61 @@ def test_end_to_end_catalog_import_prove_offsite(tmp_path, monkeypatch, capsys):
     assert data["archive"]["files"] == 1
     _code, out = cli("offsite", "--list", "unproven")
     assert out.splitlines() == ["docs/namesize.bin"]
+
+
+def test_source_with_no_files_is_a_blocker_not_a_success(tmp_path, conn, cat):
+    (tmp_path / "nas").mkdir()
+    cat(tmp_path / "nas", "nas", reference=True)
+    add_listing(conn, "example-bucket", {"a.bin": (5, "STANDARD", "q")})
+    res = offsite_report(conn)
+    assert not res.items and not res.all_proven
+    assert any("source 'nas' has no files" in b for b in res.blockers)
+    assert json.loads(render_json(res))["all_proven"] is False
+
+
+def test_archive_warning_counts_only_proven_and_unproven_is_separate(world, conn):
+    # e.mov: name_size match in DEEP_ARCHIVE (unproven); d.mov: etag-proven in GLACIER
+    conn.execute(
+        "INSERT INTO files (drive_name, rel_path, file_size, mtime_ns, etag, storage_class)"
+        " VALUES ('example-bucket', 'cold/d.mov', 40000, 1, 'g1', 'GLACIER')"
+    )
+    conn.commit()
+    prove(conn, "nas", "d.mov", "example-bucket", "cold/d.mov")
+    res = offsite_report(conn)
+    it = by_rel(res)
+    assert res.answer(it["e.mov"]) == "unproven" and it["e.mov"].archive
+    assert res.answer(it["d.mov"]) == "proven" and it["d.mov"].archive
+    counted = [w for w in res.warnings if "they count as offsite" in w]
+    assert len(counted) == 1 and counted[0].startswith("1 files")
+    assert any("not proven" in w and "do not count" in w for w in res.warnings)
+    a = json.loads(render_json(res))["archive"]
+    assert (a["files"], a["unproven_files"]) == (1, 1)
+
+
+def test_source_that_is_also_a_target_gets_a_hint(world, conn):
+    DB.set_offsite(conn, "nas", True)
+    w = [x for x in offsite_report(conn).warnings if "both a source and an offsite target" in x]
+    assert w and "mark nas --no-reference" in w[0]
+
+
+def test_list_wins_over_format_json_like_reconcile(world, conn, dbpath, capsys):
+    code, out = run(["offsite", "--list", "missing", "--format", "json"], dbpath, capsys)
+    assert out.splitlines() == ["c.mov", "d.mov"] and code == 1
+    conn.execute("UPDATE drives SET is_offsite = 1 WHERE drive_name = 'cold'")
+    # reconcile has the same rule for the same combination
+    code, out = run(
+        ["reconcile", "cold", "--against", "nas", "--list", "only-here", "--format", "json"],
+        dbpath,
+        capsys,
+    )
+    assert not out.lstrip().startswith("{")
+
+
+def test_reconcile_probable_bar_counts_etag_proofs_verified_ignores(etag_world, conn):
+    res = reconcile(conn, "usb", ["example-bucket"], min_evidence=Evidence.PROBABLE)
+    ev = {i.rec.rel: i.evidence for i in res.items}
+    assert ev["x.mov"] == Evidence.ETAG and ev["y.mov"] == Evidence.NONE
+    assert [i.rec.rel for i in res.bucket("not-covered")] == ["y.mov"]
+    default = reconcile(conn, "usb", ["example-bucket"])
+    assert all(i.evidence == Evidence.NONE for i in default.items)
+    assert any("(or probable)" in w for w in default.warnings)

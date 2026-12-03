@@ -80,7 +80,13 @@ class OffsiteResult:
 
     @property
     def archived(self) -> list[Item]:
-        return [i for i in self.items if i.archive and i.evidence > Evidence.NONE]
+        """Proven items whose only copies are in an archive class (they need a restore)."""
+        return [i for i in self.items if i.archive and self.answer(i) == PROVEN]
+
+    @property
+    def archived_unproven(self) -> list[Item]:
+        """Unproven items whose only listed copy is in an archive class."""
+        return [i for i in self.items if i.archive and self.answer(i) == UNPROVEN]
 
 
 def is_archive(storage_class: str | None) -> bool:
@@ -184,7 +190,14 @@ def offsite_report(
             warnings.append(
                 f"'{s}' is offsite and has no other offsite drive to be matched against"
             )
+        if s in kinds:
+            warnings.append(
+                f"'{s}' is both a source and an offsite target: it is treated as a source and "
+                f"does not cover itself (use `driveaudit mark {s} --no-reference` if it is only "
+                "a backup)"
+            )
         idx_all, idx_ok = indexes(s)
+        n_before = len(items)
         for f in load_files(conn, s):
             ev, m = idx_all.best(f)
             archive = False
@@ -202,12 +215,25 @@ def offsite_report(
                     archive = is_archive(classes.get(proof))
             sc = classes.get((m.drive, m.rel)) if m is not None else None
             items.append(Item(f, ev, m, sc, archive))
+        if len(items) == n_before:
+            warnings.append(
+                f"BLOCKER: source '{s}' has no files: wrong mount or empty catalog? "
+                "Nothing can be proven offsite for a source that lists nothing"
+            )
     res = OffsiteResult(src_names, sorted(kinds), kinds, min_evidence, items, warnings)
+    classes_txt = ", ".join(sorted(ARCHIVE_CLASSES))
+    if res.archived_unproven:
+        u = res.archived_unproven
+        warnings.append(
+            f"{len(u):,} files ({fmt_bytes(sum(i.rec.size for i in u))}) are listed only in an "
+            f"archive storage class ({classes_txt}) and are not proven: they do not count as "
+            "offsite"
+        )
     if res.archived:
         a = res.archived
         warnings.append(
             f"{len(a):,} files ({fmt_bytes(sum(i.rec.size for i in a))}) are offsite only in an "
-            f"archive storage class ({', '.join(sorted(ARCHIVE_CLASSES))}): they count as offsite "
+            f"archive storage class ({classes_txt}): they count as offsite "
             "but need a restore before anyone can read them"
         )
     return res
@@ -349,7 +375,12 @@ def render_json(res: OffsiteResult, *, include_files: bool = False) -> str:
             for kind in (PROVEN, UNPROVEN, MISSING)
         },
         "storage_classes": _classes(res),
-        "archive": {"classes": sorted(ARCHIVE_CLASSES), **_sum(arch)},
+        "archive": {
+            "classes": sorted(ARCHIVE_CLASSES),
+            **_sum(arch),  # proven items that need a restore
+            "unproven_files": len(res.archived_unproven),
+            "unproven_bytes": sum(i.rec.size for i in res.archived_unproven),
+        },
         "warnings": res.warnings,
         "blockers": res.blockers,
         "notes": [ENCRYPTED_NOTE],

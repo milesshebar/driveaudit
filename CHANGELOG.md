@@ -29,7 +29,10 @@
   `--list proven|unproven|missing [-0]`, `--format json`. Encrypted or opaque backup repositories
   (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read as unknown, and the report says so.
 - `reconcile` and `plan` accept `--min-evidence etag`; the default stays `verified`, and etag proofs
-  count only at that bar.
+  count only at the `etag` or `probable` bar (never at `verified`). `reconcile --format json` gains an
+  `etag` key in `counts` (additive; always present).
+- `offsite`: a source with no files is a blocker; the archive warning and `archive` totals count proven
+  files only, with separate `unproven_*` figures; a source that is also an offsite target gets a hint.
 
 ### ETag proofs
 

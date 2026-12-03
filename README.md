@@ -201,7 +201,7 @@ file) · `2` error · `130` interrupted.
 - **listed offsite but unproven**: only `name_size` (or `probable` or `etag` below the bar). `name_size` never counts as covered: a listing has no hash, so a same-name, same-size object is a hint, not a copy.
 - **not offsite**: no match on any offsite target.
 
-A drive that is both source and offsite does not cover itself: for its own files it is never a target, though it can be a target for another source. Each file is attributed to the target holding its best match, so the per-target numbers add up to the files matched, not to what a target holds in all.
+A drive that is both source and offsite does not cover itself: for its own files it is never a target, though it can be a target for another source. The report says so in a warning (use `mark NAME --no-reference` if the drive is only a backup). Each file is attributed to the target holding its best match, so the per-target numbers add up to the files matched, not to what a target holds in all.
 
 ```text
 $ driveaudit offsite
@@ -237,15 +237,15 @@ List them: driveaudit offsite --list proven|unproven|missing  [-0]
 
 `--list proven|unproven|missing` prints paths (control characters shown escaped; `-0` prints raw NUL-separated paths for `xargs -0`); with more than one source each line is `NAME:path`. Exit code `1` when any file is not proven offsite or there is a blocker.
 
-**Storage classes.** Each matched object's storage class is shown. `GLACIER` and `DEEP_ARCHIVE` objects count as offsite but carry a warning with counts and bytes: nobody can read them until they are restored. `GLACIER_IR` (instant retrieval) and the other classes are readable and get no warning. A file that also has a readable copy at the same evidence level is not flagged. Intelligent-Tiering archive tiers do not show in a listing's storage class, so they are not detected.
+**Storage classes.** Each matched object's storage class is shown. `GLACIER` and `DEEP_ARCHIVE` objects count as offsite, when the file is proven, but carry a warning with counts and bytes: nobody can read them until they are restored. A file whose only listed copy is in an archive class and is not proven (a `name_size` match) does not count; it gets its own warning line and the JSON `archive.unproven_*` fields. `GLACIER_IR` (instant retrieval) and the other classes are readable and get no warning. A file that also has a readable copy at the same evidence level is not flagged. Intelligent-Tiering archive tiers do not show in a listing's storage class, so they are not detected.
 
-**Blockers and warnings.** An incomplete or untrusted listing is a blocker (a failed listing is never an empty bucket), as are an incomplete source or offsite drive catalog and a source and an offsite drive that overlap. Warnings (not blockers): catalogs and listings older than 30 days are marked `STALE`, entries skipped on a source (symlinks, skip rules) are outside the report, and the age of every input is printed.
+**Blockers and warnings.** An incomplete or untrusted listing is a blocker (a failed listing is never an empty bucket), as is a source with no files (wrong mount or empty catalog: nothing is not "all proven"), as are an incomplete source or offsite drive catalog and a source and an offsite drive that overlap. Warnings (not blockers): catalogs and listings older than 30 days are marked `STALE`, entries skipped on a source (symlinks, skip rules) are outside the report, and the age of every input is printed.
 
 **Encrypted or opaque backup repositories read as unknown.** restic, Borg, Kopia, Arq, Duplicacy, rclone crypt and the like store files in a form driveaudit cannot see inside, so a file backed up only there shows up here as "not offsite" or "unproven". "No match" in that case means unknown, not "not offsite"; the report prints a note to that effect whenever it reports files that are not proven.
 
-`--format json` prints, with the top-level keys `sources`, `targets` (per target: `kind`, `holds`, `proven`, `unproven`, each `{files, bytes}`), `required_evidence`, `all_proven`, `answers` (`proven`, `unproven`, `missing`, each `{files, bytes, by_evidence: {verified|etag|probable|name_size: {files, bytes}}}`), `storage_classes`, `archive` (`classes`, `files`, `bytes`), `warnings`, `blockers` and `notes`; `--include-files` adds `files`, one row per source file with `answer`, `evidence`, `match` (target, path, storage class) and `archive`.
+`--format json` prints, with the top-level keys `sources`, `targets` (per target: `kind`, `holds`, `proven`, `unproven`, each `{files, bytes}`), `required_evidence`, `all_proven`, `answers` (`proven`, `unproven`, `missing`, each `{files, bytes, by_evidence: {verified|etag|probable|name_size: {files, bytes}}}`), `storage_classes`, `archive` (`classes`; `files`, `bytes` for proven files needing a restore; `unproven_files`, `unproven_bytes`), `warnings`, `blockers` and `notes`; `--include-files` adds `files`, one row per source file with `answer`, `evidence`, `match` (target, path, storage class) and `archive`.
 
-`reconcile` and `plan` still pool every reference and still require `verified` to retire a drive. `--min-evidence etag` is accepted there too: a valid etag proof against a reference listing then lifts a file to `etag`. Without it etag proofs never count as covered (`reconcile` says how many it ignored).
+`reconcile` and `plan` still pool every reference and still require `verified` to retire a drive. `--min-evidence etag` (and `probable`, which is weaker) lets a valid etag proof against a reference listing lift a file to `etag`; at the default `verified` bar etag proofs never count. Without it etag proofs never count as covered (`reconcile` says how many it ignored).
 
 ## Configuration
 

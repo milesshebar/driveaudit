@@ -167,7 +167,7 @@ def reconcile(
         ev, match = index.best(f)
         proof = proofs.get((f.drive, f.rel))
         if proof and ev < Evidence.ETAG:
-            if min_evidence == Evidence.ETAG:  # only at this bar does an etag proof count
+            if min_evidence <= Evidence.ETAG:  # only at the etag or probable bar does a proof count
                 ev, match = Evidence.ETAG, by_key.get(proof)
             else:
                 etag_unused += 1
@@ -175,7 +175,7 @@ def reconcile(
     if etag_unused:
         warnings.append(
             f"{etag_unused:,} files have a valid etag proof against a reference listing that is "
-            "not counted at this evidence bar; pass --min-evidence etag to count them"
+            "not counted at the verified bar; pass --min-evidence etag (or probable) to count them"
         )
     res = ReconcileResult(drive, sorted(references), min_evidence, items, warnings)
     res.etag_unused = etag_unused
