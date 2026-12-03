@@ -401,3 +401,103 @@ def test_end_to_end_with_imported_listing(tmp_path, monkeypatch, capsys):
     assert data["answers"]["missing"]["files"] == 1  # b.jpg
     assert data["archive"]["files"] == 1  # the only listed copy is in GLACIER
     assert data["targets"]["bkt"]["kind"] == "listing"
+
+
+def test_end_to_end_catalog_import_prove_offsite(tmp_path, monkeypatch, capsys):
+    """The real CLI path: catalog, import-listing --offsite, prove (writes the proofs), offsite."""
+    import hashlib
+
+    monkeypatch.setenv("DRIVEAUDIT_DB", str(tmp_path / "state" / "catalog.db"))
+    monkeypatch.chdir(tmp_path)
+    mib = 1024 * 1024
+    single = blob("single", 30_000)
+    glacier = blob("glacier", 31_000)
+    multi = blob("multi", 11 * mib)
+    part = 5 * mib
+    multi_etag = (
+        hashlib.md5(
+            b"".join(hashlib.md5(multi[i : i + part]).digest() for i in range(0, len(multi), part))
+        ).hexdigest()
+        + "-3"
+    )
+    make_tree(
+        tmp_path / "nas",
+        {
+            "docs/single.bin": single,
+            "video/multi.bin": multi,
+            "docs/glacier.bin": glacier,
+            "docs/namesize.bin": blob("namesize", 32_000),
+            "docs/missing.bin": blob("missing", 33_000),
+            "docs/onverified.bin": blob("onverified", 34_000),
+        },
+    )
+    make_tree(tmp_path / "cold", {"copy/onverified.bin": blob("onverified", 34_000)})
+
+    def obj(key, size, etag, sc="STANDARD"):
+        return {
+            "Key": "backup/" + key,
+            "Size": size,
+            "ETag": f'"{etag}"',
+            "StorageClass": sc,
+            "LastModified": "2024-03-04T12:00:00.000Z",
+        }
+
+    listing = tmp_path / "l.json"
+    listing.write_text(
+        json.dumps(
+            {
+                "Contents": [
+                    obj("docs/single.bin", len(single), hashlib.md5(single).hexdigest()),
+                    obj("video/multi.bin", len(multi), multi_etag),
+                    obj(
+                        "docs/glacier.bin",
+                        len(glacier),
+                        hashlib.md5(glacier).hexdigest(),
+                        "GLACIER",
+                    ),
+                    obj("elsewhere/namesize.bin", 32_000, "not-an-md5-etag"),
+                ]
+            }
+        )
+    )
+
+    def cli(*argv):
+        with pytest.raises(SystemExit) as e:
+            main(list(argv))
+        return e.value.code, capsys.readouterr().out
+
+    assert cli("catalog", str(tmp_path / "nas"), "--name", "nas", "--reference")[0] == 0
+    assert cli("catalog", str(tmp_path / "cold"), "--name", "cold", "--offsite")[0] == 0
+    assert cli("hash")[0] == 0  # full hashes on both, so the cold copy is a verified match
+    code, _ = cli(
+        "import-listing", str(listing), "--name", "bkt", "--location",
+        "s3://example-bucket/backup", "--offsite",
+    )  # fmt: skip
+    assert code == 0
+    code, out = cli("prove", "nas", "--against", "bkt", "--part-size", str(part))
+    assert code == 0 and "match" in out
+
+    code, text = cli("offsite")
+    assert code == 1
+    assert "PROVEN OFFSITE            4 files" in text and "etag " in text and "verified " in text
+    assert "(needs restore)" in text and "NOT all proven offsite" in text
+
+    code, out = cli("offsite", "--format", "json", "--include-files")
+    data = json.loads(out)
+    rows = {f["path"]: f for f in data["files"]}
+    assert {p: r["answer"] for p, r in rows.items()} == {
+        "docs/single.bin": "proven",
+        "video/multi.bin": "proven",
+        "docs/glacier.bin": "proven",
+        "docs/onverified.bin": "proven",
+        "docs/namesize.bin": "unproven",
+        "docs/missing.bin": "missing",
+    }
+    assert rows["docs/single.bin"]["evidence"] == rows["video/multi.bin"]["evidence"] == "etag"
+    assert rows["docs/glacier.bin"]["evidence"] == "etag" and rows["docs/glacier.bin"]["archive"]
+    assert rows["docs/onverified.bin"]["evidence"] == "verified"
+    assert rows["docs/namesize.bin"]["evidence"] == "name_size"
+    assert data["answers"]["proven"]["by_evidence"]["etag"]["files"] == 3
+    assert data["archive"]["files"] == 1
+    _code, out = cli("offsite", "--list", "unproven")
+    assert out.splitlines() == ["docs/namesize.bin"]

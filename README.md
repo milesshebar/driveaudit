@@ -228,7 +228,7 @@ Storage classes of matched objects:
   ! offsite drive 'cold' was cataloged 0.0 hours ago
   ! listing 'example-bucket' was taken 2.0 days ago
   ! 1 files (3.9 KB) are offsite only in an archive storage class (DEEP_ARCHIVE, GLACIER): they count as offsite but need a restore before anyone can read them
-  ! note: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read as unknown: ...
+  ! note: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read as unknown: driveaudit cannot see inside them, so files kept only there show as not offsite or unproven
 
 RESULT: NOT all proven offsite - 2 files (6.8 KB) still need attention.
 
