@@ -17,7 +17,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
 from . import db as DB
@@ -287,10 +287,13 @@ def prove_drive(
     part_size: int | None = None,
     candidates: Sequence[int] | None = None,
     log: Callable[[str], None] = print,
+    pairs: Iterable[tuple[sqlite3.Row, list[tuple[sqlite3.Row, bool]]]] | None = None,
 ) -> ProveResult:
     """Prove files of the mounted drive ``local`` against the objects of ``listing``.
 
-    Reads each candidate file once. Stores etag_proofs rows and, from the same read, the file's
+    ``pairs`` replaces the automatic pairing (same size, then same key or name) with explicit
+    (local files row, [(listing files row, same key)]) pairs, as ``verify-upload`` does for the
+    keys a plan put each file at. Reads each candidate file once. Stores etag_proofs rows and, from the same read, the file's
     full (and missing partial) SHA-256, but only if its size and mtime still match the catalog.
     """
     drive = DB.require_drive(conn, local)
@@ -311,7 +314,7 @@ def prove_drive(
     guard = Root(root, drive["root_ino"], not drive["cross_devices"])
     res = ProveResult()
     consecutive_errors = 0
-    for f, objs in list(_pairs(conn, local, listing)):
+    for f, objs in list(pairs if pairs is not None else _pairs(conn, local, listing)):
         if not objs:
             res.no_object += 1
             continue
@@ -382,7 +385,13 @@ def prove_drive(
                 "ON CONFLICT(local_drive, local_rel, listing_drive, listing_rel) DO UPDATE SET "
                 "local_size = excluded.local_size, local_mtime_ns = excluded.local_mtime_ns, "
                 "etag = excluded.etag, result = excluded.result, part_size = excluded.part_size, "
-                "checked_at = excluded.checked_at",
+                "checked_at = excluded.checked_at "
+                # A name-only pairing (unknown) never erases a same-key 'different' about the same
+                # file version and the same listed ETag: the stronger finding stands.
+                "WHERE NOT (etag_proofs.result = 'different' AND excluded.result = 'unknown' "
+                "AND etag_proofs.local_size = excluded.local_size "
+                "AND etag_proofs.local_mtime_ns = excluded.local_mtime_ns "
+                "AND lower(etag_proofs.etag) = lower(excluded.etag))",
                 (
                     local,
                     f["rel_path"],

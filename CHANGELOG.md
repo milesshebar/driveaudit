@@ -17,8 +17,8 @@
 - `hash`, `verify`, `watch`, `reconcile --live`, overlap detection, `dedupe`, `plan`, `catalog`, `drives`
   and `mark` understand listings: listings are never hashed, verified or treated as mounted volumes;
   `reconcile --live` reports "needs a newer listing"; listings overlap by bucket and prefix, never by
-  disk path; `dedupe` does not ask you to mount or hash a bucket; `plan` refuses a bucket destination
-  (`--dest s3://...`) and a listing as a source.
+  disk path; `dedupe` does not ask you to mount or hash a bucket; `plan` refuses a listing as a source
+  (a bucket destination gets upload lists; see below).
 - Docs: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read
   as unknown, since driveaudit cannot see inside them.
 - Offsite role: `mark NAME --offsite` / `--no-offsite`, `catalog --offsite`, `import-listing --offsite`; `drives` shows the role.
@@ -50,6 +50,29 @@
   compared ignoring case and stored as listed. Part sizes also include 10, 20 and 25 MiB and the smallest
   whole-MiB size for N parts. Proofs commit per file; a stored full hash that disagrees with the fresh
   SHA-256 is warned about and kept; ten or more mismatches with no match hint at SSE-KMS/SSE-C.
+
+### Upload lists
+
+- `plan --dest s3://BUCKET[/PREFIX]`: the same selection as a folder plan, written as upload lists for
+  another tool (driveaudit still never uploads): per drive a NUL-separated list and an rclone
+  `--files-from-raw` list, plus `upload.json` (source path, key, size, mtime, SHA-256). Prints object
+  count, bytes and small objects (under 128 KiB), and an `rclone copy --ignore-existing` command
+  (`--rclone-remote`, `--storage-class`).
+- Names the tools cannot carry (not UTF-8, line breaks, other control characters, keys over 1,024 bytes)
+  and conflicts (a key taken by an object of another size in an imported destination listing, or by
+  another file of the plan) are left out of the lists and named; same key and size is not uploaded again.
+  `--dest-listing` picks the listing; without one, conflicts are reported as unknown. An incomplete
+  destination listing is a blocker.
+- `verify-upload PLAN --against LISTING`: per planned file `etag`, `size_only`, `missing`,
+  `size_mismatch`, `pre_existing` (same size but already there before the plan, and not ETag-proven),
+  `etag_different` or `not_uploaded`, plus wrong storage class. Size-only results are
+  labeled as such; `--require-etag` fails on them; `--prove` reads the sources and stores ETag proofs for
+  exactly the planned keys. A listing older than the plan, or incomplete, is a blocker.
+- Bucket plans are plan file version 2 (`dest_kind: "bucket"`); folder plans stay version 1.
+  `verify-copy` refuses a bucket plan and `verify-upload` a folder plan.
+- `prove`: a name-only pairing (`unknown`) no longer overwrites a stored same-key `different` for the
+  same file version and listed ETag.
+- Docs: an ETag match proves the transfer, not that the source file was good.
 
 ## 1.0.0
 

@@ -257,32 +257,49 @@ def is_listing(row: sqlite3.Row | None) -> bool:
     return row is not None and row["kind"] == "listing"
 
 
-def etag_proofs(
-    conn: sqlite3.Connection, listing_names: Iterable[str]
-) -> dict[tuple[str, str], tuple[str, str]]:
-    """(local_drive, local_rel) -> (listing_drive, listing_rel) for proofs with result 'match'
-    that are still valid: the local files row still has local_size/local_mtime_ns, and the listing
-    files row still exists with the same etag (or, when it has no etag, the same md5, as rclone
-    reports) and size. Stale or non-match rows are ignored."""
+def valid_etag_proofs(conn: sqlite3.Connection, listing_names: Iterable[str]) -> list[sqlite3.Row]:
+    """Every etag_proofs row against ``listing_names`` that is still valid, whatever its result:
+    the local files row still has local_size/local_mtime_ns, and the listing files row still
+    exists with the same etag (or, when it has no etag, the same md5, as rclone reports) and size.
+    Columns: local_drive, local_rel, local_size, local_mtime_ns, listing_drive, listing_rel, result.
+    """
     names = list(listing_names)
     if not names:
-        return {}
+        return []
     marks = ",".join("?" * len(names))
-    rows = conn.execute(
-        f"""SELECT p.local_drive, p.local_rel, p.listing_drive, p.listing_rel
+    return conn.execute(
+        f"""SELECT p.local_drive, p.local_rel, p.local_size, p.local_mtime_ns,
+                   p.listing_drive, p.listing_rel, p.result
             FROM etag_proofs p
             JOIN files l ON l.drive_name = p.local_drive AND l.rel_path = p.local_rel
                         AND l.file_size = p.local_size AND l.mtime_ns = p.local_mtime_ns
             JOIN files o ON o.drive_name = p.listing_drive AND o.rel_path = p.listing_rel
                         AND COALESCE(o.etag, o.md5) = p.etag AND o.file_size = p.local_size
-            WHERE p.result = 'match' AND p.listing_drive IN ({marks})
+            WHERE p.listing_drive IN ({marks})
             ORDER BY p.listing_drive, p.listing_rel""",
         names,
-    )
+    ).fetchall()
+
+
+def etag_proofs(
+    conn: sqlite3.Connection, listing_names: Iterable[str]
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """(local_drive, local_rel) -> (listing_drive, listing_rel) for still-valid proofs with result
+    'match' (see ``valid_etag_proofs``). Stale or non-match rows are ignored."""
     out: dict[tuple[str, str], tuple[str, str]] = {}
-    for r in rows:
-        out.setdefault((r[0], r[1]), (r[2], r[3]))
+    for r in valid_etag_proofs(conn, listing_names):
+        if r["result"] == "match":
+            out.setdefault(
+                (r["local_drive"], r["local_rel"]), (r["listing_drive"], r["listing_rel"])
+            )
     return out
+
+
+def location_contains(outer: str, inner: str) -> bool:
+    """Does listing location ``outer`` cover every key under ``inner`` (same bucket, and
+    ``outer``'s prefix equal to or a parent of ``inner``'s)? Compared as strings."""
+    (bo, po), (bi, pi) = split_location(outer), split_location(inner)
+    return bo == bi and (not po or pi == po or pi.startswith(po + "/"))
 
 
 def refresh_totals(conn: sqlite3.Connection, name: str, *, commit: bool = True) -> None:
