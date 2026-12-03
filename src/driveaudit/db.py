@@ -225,7 +225,8 @@ def etag_proofs(
 ) -> dict[tuple[str, str], tuple[str, str]]:
     """(local_drive, local_rel) -> (listing_drive, listing_rel) for proofs with result 'match'
     that are still valid: the local files row still has local_size/local_mtime_ns, and the listing
-    files row still exists with the same etag and size. Stale or non-match rows are ignored."""
+    files row still exists with the same etag (or, when it has no etag, the same md5, as rclone
+    reports) and size. Stale or non-match rows are ignored."""
     names = list(listing_names)
     if not names:
         return {}
@@ -236,7 +237,7 @@ def etag_proofs(
             JOIN files l ON l.drive_name = p.local_drive AND l.rel_path = p.local_rel
                         AND l.file_size = p.local_size AND l.mtime_ns = p.local_mtime_ns
             JOIN files o ON o.drive_name = p.listing_drive AND o.rel_path = p.listing_rel
-                        AND o.etag = p.etag AND o.file_size = p.local_size
+                        AND COALESCE(o.etag, o.md5) = p.etag AND o.file_size = p.local_size
             WHERE p.result = 'match' AND p.listing_drive IN ({marks})
             ORDER BY p.listing_drive, p.listing_rel""",
         names,

@@ -134,3 +134,17 @@ def test_forget_drive_cleans_proofs_for_either_side(conn):
     _proof(conn)
     DB.forget_drive(conn, "loc")
     assert conn.execute("SELECT COUNT(*) FROM etag_proofs").fetchone()[0] == 0
+
+
+def test_etag_proofs_accepts_listing_md5_when_listing_has_no_etag(conn):
+    _seed(conn)
+    conn.execute("UPDATE files SET etag = NULL, md5 = 'abc' WHERE drive_name = 'bkt'")
+    _proof(conn)
+    assert DB.etag_proofs(conn, ["bkt"]) == {("loc", "a.jpg"): ("bkt", "photos/a.jpg")}
+    conn.execute("UPDATE files SET md5 = 'changed' WHERE drive_name = 'bkt'")
+    conn.commit()
+    assert DB.etag_proofs(conn, ["bkt"]) == {}
+    # an etag, when listed, wins over md5
+    conn.execute("UPDATE files SET etag = 'abc', md5 = 'other' WHERE drive_name = 'bkt'")
+    conn.commit()
+    assert DB.etag_proofs(conn, ["bkt"]) == {("loc", "a.jpg"): ("bkt", "photos/a.jpg")}
