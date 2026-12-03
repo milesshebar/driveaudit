@@ -320,18 +320,18 @@ fast on big drives, and why a drive you have not hashed shows `name_size` at bes
 objects in an imported bucket listing. It recomputes each file's S3 ETag with `hashlib` and compares it
 with the listed one: the hex MD5 for a single-part object, or for a multipart object the MD5 of the
 concatenated part MD5s plus `-N`. A multipart ETag does not record the part size, so the candidates are
-inferred from the object size and `N` (common tool defaults such as 8 MiB, 16 MiB, 64 MiB and any
-power-of-two MiB, within S3's limits: parts of at least 5 MiB, at most 10,000); `--part-size BYTES` tries
+inferred from the object size and `N` (common tool defaults such as 8, 10, 16, 20, 25 and 64 MiB, any
+power-of-two MiB and the smallest whole-MiB size that gives N parts, within S3's limits: parts of at least 5 MiB, at most 10,000); `--part-size BYTES` tries
 one more. Only files whose size equals a listed object's size and whose key or name matches are read, once each: every
 candidate layout and the file's SHA-256 are computed in that one read, and the SHA-256 is stored on the
-catalog row (only if size and mtime still match), so the file also gains a full hash. Proofs are stored
+catalog row (only if size and mtime still match), so the file also gains a full hash. If the row already holds a different full hash for the same size and mtime, `prove` warns, keeps the stored one and counts it in the summary. Each file's proofs are committed as soon as it is read. ETag values are stored as listed and compared ignoring case. Proofs are stored
 and survive until the local file or the listed object changes.
 
 | result | meaning |
 |---|---|
 | `match` | the recomputed ETag equals the listed one: evidence level `etag` |
 | `unknown` | could not be decided: a multipart ETag that matches no guessed layout, no possible layout, or an ETag that is not an MD5 |
-| `different` | a plain 32-hex ETag that is not the file's MD5 |
+| `different` | a plain 32-hex ETag that is not the file's MD5, on an object with the same key and size. A file paired only by name and size is never `different`: its mismatch is `unknown` |
 
 What `etag` evidence means, and does not:
 
@@ -340,7 +340,7 @@ What `etag` evidence means, and does not:
   An archived object (Glacier, Deep Archive) cannot be re-read to check.
 - ETags of SSE-KMS and SSE-C objects are not MD5s of the content and will never match. A listing does
   not say how an object was encrypted, so such an object can show up as `different` (single part) or
-  `unknown` (multipart). Treat `different` as "look at this one", not as proof the object is damaged.
+  `unknown` (multipart). Treat `different` as "look at this one", not as proof the object is damaged. When a run has ten or more `different` results and no plain-MD5 match, `prove` prints a stderr hint that the bucket probably uses SSE-KMS or SSE-C.
 - A multipart mismatch under guessed layouts is `unknown`, never `different`: the upload may have used
   a part size that is not a candidate.
 - Encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt and the

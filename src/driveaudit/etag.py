@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from . import db as DB
 from .config import PARTIAL_CHUNK
 from .hasher import FileChanged, Root, Stamp, stream_file
-from .util import basename_of, db_to_path
+from .util import basename_of, db_to_path, display_path
 from .volumes import identify
 
 MiB = 1 << 20
@@ -31,7 +31,8 @@ MIN_PART = 5 * MiB  # S3: every part but the last is at least this
 MAX_PART = 5 * 1024 * MiB
 MAX_PARTS = 10_000
 # Common tool defaults (aws CLI 8 MiB, others); any power-of-two MiB is added too.
-COMMON_PART_MIB = (5, 8, 15, 16, 32, 50, 64, 100, 128, 256, 512, 1024)
+COMMON_PART_MIB = (5, 8, 10, 15, 16, 20, 25, 32, 50, 64, 100, 128, 256, 512, 1024)
+SSE_HINT_MIN = 10  # plain-MD5 mismatches (and no plain-MD5 match) before hinting at SSE-KMS/SSE-C
 
 _SINGLE = re.compile(r"^[0-9a-fA-F]{32}$")
 _MULTI = re.compile(r"^[0-9a-fA-F]{32}-([0-9]+)$")
@@ -60,6 +61,9 @@ def candidate_part_sizes(size: int, parts: int, override: int | None = None) -> 
         cands = [override]
     else:
         pool = {m * MiB for m in COMMON_PART_MIB}
+        if parts > 1:  # the smallest whole-MiB part size that gives N parts
+            per = -(-size // parts)  # ceil(size / parts)
+            pool.add(-(-per // MiB) * MiB)
         p = MiB
         while p <= MAX_PART:
             pool.add(p)
@@ -197,25 +201,38 @@ def plan_read(
 
 
 def judge(
-    size: int, t: Target, d: Digests | None, override: int | None = None, candidates=None
+    size: int,
+    t: Target,
+    d: Digests | None,
+    override: int | None = None,
+    candidates=None,
+    *,
+    same_key: bool = True,
 ) -> Outcome:
-    """Result for one object given what the read produced (``d`` None: nothing was read)."""
+    """Result for one object given what the read produced (``d`` None: nothing was read).
+
+    The returned etag is the listed value exactly as listed; comparison ignores case. A mismatch
+    is ``different`` only for the same key; a pairing by name and size alone can only be unknown.
+    """
     if not t.etag:
-        md5 = (t.md5 or "").lower()
-        if d is not None and d.md5 and d.md5 == md5:
+        md5 = t.md5 or ""
+        if d is not None and d.md5 and d.md5 == md5.lower():
             return Outcome("match", md5)
         return Outcome("unknown", md5)  # rclone's MD5 is a hint about the object: never 'different'
-    e = clean_etag(t.etag)
+    raw = t.etag
+    e = clean_etag(raw)
     kind, n = etag_kind(e)
     if d is None or kind == "other":
-        return Outcome("unknown", e)
+        return Outcome("unknown", raw)
     if kind == "single":
-        return Outcome("match" if d.md5 == e else "different", e)
+        if d.md5 == e:
+            return Outcome("match", raw)
+        return Outcome("different" if same_key else "unknown", raw)
     sizes = candidates if candidates is not None else candidate_part_sizes(size, n, override)
     for p in sizes:
         if d.multipart.get(p) == e:
-            return Outcome("match", e, p)
-    return Outcome("unknown", e)
+            return Outcome("match", raw, p)
+    return Outcome("unknown", raw)
 
 
 @dataclass
@@ -229,12 +246,19 @@ class ProveResult:
     unreadable: int = 0
     bytes_read: int = 0
     stopped_early: bool = False
+    hash_conflicts: int = 0  # fresh SHA-256 differs from the stored full hash (same size and mtime)
+    single_matches: int = 0  # plain-MD5 matches (ETag or rclone MD5)
     items: list[tuple[str, str, str, int | None]] = field(default_factory=list)
     # (result, local rel (db form), listing rel, part size)
 
+    @property
+    def sse_hint(self) -> bool:
+        """Many plain-MD5 mismatches and no plain-MD5 match: the bucket likely uses SSE-KMS/SSE-C."""
+        return self.counts["different"] >= SSE_HINT_MIN and self.single_matches == 0
+
 
 def _pairs(conn: sqlite3.Connection, local: str, listing: str):
-    """Yield (local row, [object rows]) for local files with a same-size, same-key or
+    """Yield (local row, [(object row, same key)]) for local files with a same-size, same-key or
     same-name object. Files without one are yielded with an empty list (and never read)."""
     objs: dict[int, list[sqlite3.Row]] = {}
     for o in conn.execute(
@@ -246,12 +270,12 @@ def _pairs(conn: sqlite3.Connection, local: str, listing: str):
         "SELECT * FROM files WHERE drive_name = ? ORDER BY file_size DESC, rel_path", (local,)
     ):
         same = objs.get(f["file_size"], [])
-        by_key = [o for o in same if o["rel_path"] == f["rel_path"]]
+        by_key = [(o, True) for o in same if o["rel_path"] == f["rel_path"]]
         if by_key:
             yield f, by_key
         else:
             name = basename_of(f["rel_path"])
-            yield f, [o for o in same if basename_of(o["rel_path"]) == name]
+            yield f, [(o, False) for o in same if basename_of(o["rel_path"]) == name]
 
 
 def prove_drive(
@@ -287,19 +311,18 @@ def prove_drive(
     guard = Root(root, drive["root_ino"], not drive["cross_devices"])
     res = ProveResult()
     consecutive_errors = 0
-    pending = 0
     for f, objs in list(_pairs(conn, local, listing)):
         if not objs:
             res.no_object += 1
             continue
         stamp = Stamp(f["file_size"], f["mtime_ns"])
         todo = []
-        for o in objs:
+        for o, same_key in objs:
             ident = o["etag"] or o["md5"]
             cached = conn.execute(
                 "SELECT 1 FROM etag_proofs WHERE local_drive = ? AND local_rel = ? "
                 "AND listing_drive = ? AND listing_rel = ? AND result = 'match' "
-                "AND local_size = ? AND local_mtime_ns = ? AND etag = ?",
+                "AND local_size = ? AND local_mtime_ns = ? AND lower(etag) = lower(?)",
                 (
                     local,
                     f["rel_path"],
@@ -313,14 +336,14 @@ def prove_drive(
             if cached:
                 res.cached += 1
             else:
-                todo.append((o, Target(o["etag"], o["md5"])))
+                todo.append((o, Target(o["etag"], o["md5"]), same_key))
         if not todo:
             continue
         if consecutive_errors >= 5 and not os.path.isdir(root):
             log(f"warning: {root} went away; stopping. Proofs so far are saved.")
             res.stopped_early = True
             break
-        want_md5, sizes = plan_read(f["file_size"], [t for _, t in todo], part_size, candidates)
+        want_md5, sizes = plan_read(f["file_size"], [t for _, t, _k in todo], part_size, candidates)
         d = None
         if want_md5 or sizes:
             path = os.path.join(root, db_to_path(f["rel_path"]))
@@ -334,6 +357,13 @@ def prove_drive(
                 )
                 if cur.rowcount == 0:
                     raise FileChanged("catalog row changed while reading")
+                if f["full_hash"] and f["full_hash"] != d.sha256:
+                    res.hash_conflicts += 1
+                    log(
+                        f"warning: {display_path(f['rel_path'])} has the size and mtime it was "
+                        "cataloged with but its SHA-256 differs from the stored full hash; "
+                        "the stored hash was kept. Re-catalog this drive."
+                    )
                 res.bytes_read += d.size
                 consecutive_errors = 0
             except FileChanged:
@@ -343,8 +373,8 @@ def prove_drive(
                 res.unreadable += 1
                 consecutive_errors += 1
                 continue
-        for o, t in todo:
-            out = judge(f["file_size"], t, d, part_size, candidates)
+        for o, t, same_key in todo:
+            out = judge(f["file_size"], t, d, part_size, candidates, same_key=same_key)
             conn.execute(
                 "INSERT INTO etag_proofs (local_drive, local_rel, local_size, local_mtime_ns, "
                 "listing_drive, listing_rel, etag, result, part_size, checked_at) "
@@ -367,10 +397,8 @@ def prove_drive(
                 ),
             )
             res.counts[out.result] += 1
+            if out.result == "match" and out.part_size is None:
+                res.single_matches += 1
             res.items.append((out.result, f["rel_path"], o["rel_path"], out.part_size))
-        pending += 1
-        if pending >= 100:
-            conn.commit()
-            pending = 0
-    conn.commit()
+        conn.commit()  # per file: the write lock is never held across a long read
     return res

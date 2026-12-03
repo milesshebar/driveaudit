@@ -114,8 +114,8 @@ def test_multipart_infers_part_size(conn, local, part_mib):
 def test_multipart_wrong_guess_stays_unknown(conn, local):
     data = blob("m", 17 * MiB)
     root = local({"big.bin": data})
-    # uploaded with a 6 MiB part size: 3 parts, but 6 MiB is not a candidate
-    add_listing(conn, {"big.bin": (len(data), multipart_etag(data, 6 * MiB), None)})
+    # uploaded with a 7 MiB part size: 3 parts, but 7 MiB is not a candidate
+    add_listing(conn, {"big.bin": (len(data), multipart_etag(data, 7 * MiB), None)})
     res = run(conn, root)
     assert res.counts == {"match": 0, "unknown": 1, "different": 0}
     assert proofs(conn)[("big.bin", "big.bin")][0] == "unknown"
@@ -124,10 +124,10 @@ def test_multipart_wrong_guess_stays_unknown(conn, local):
 def test_part_size_override_finds_unusual_layout(conn, local):
     data = blob("m", 17 * MiB)
     root = local({"big.bin": data})
-    add_listing(conn, {"big.bin": (len(data), multipart_etag(data, 6 * MiB), None)})
-    res = run(conn, root, part_size=6 * MiB)
+    add_listing(conn, {"big.bin": (len(data), multipart_etag(data, 7 * MiB), None)})
+    res = run(conn, root, part_size=7 * MiB)
     assert res.counts["match"] == 1
-    assert proofs(conn)[("big.bin", "big.bin")][1] == 6 * MiB
+    assert proofs(conn)[("big.bin", "big.bin")][1] == 7 * MiB
 
 
 def test_multipart_content_mismatch_is_unknown_never_different(conn, local):
@@ -146,11 +146,11 @@ def test_injected_small_part_sizes(conn, local):
 
 
 def test_candidate_part_sizes_inference():
-    assert E.candidate_part_sizes(17 * MiB, 3) == [8 * MiB]
+    assert E.candidate_part_sizes(17 * MiB, 3) == [6 * MiB, 8 * MiB]
     assert E.candidate_part_sizes(17 * MiB, 4) == [5 * MiB]
-    assert E.candidate_part_sizes(17 * MiB, 2) == [15 * MiB, 16 * MiB]
+    assert E.candidate_part_sizes(17 * MiB, 2) == [9 * MiB, 10 * MiB, 15 * MiB, 16 * MiB]
     assert E.candidate_part_sizes(17 * MiB, 20_000) == []
-    assert E.candidate_part_sizes(17 * MiB, 3, override=6 * MiB) == [6 * MiB]
+    assert E.candidate_part_sizes(17 * MiB, 3, override=7 * MiB) == [7 * MiB]
     assert E.candidate_part_sizes(17 * MiB, 3, override=4 * MiB) == []
     assert len(E.candidate_part_sizes(3 * MiB, 1)) == 1
 
@@ -275,3 +275,94 @@ def test_cli_exit_codes_and_json(conn, local, dbpath, capsys):
     with pytest.raises(SystemExit):
         cli.main([*args, "--list", "different"])
     assert capsys.readouterr().out.strip() == "b.bin\tb.bin"
+
+
+def test_ten_mib_parts_of_a_twenty_mib_file(conn, local):
+    data = blob("t", 20 * MiB)
+    root = local({"t.bin": data})
+    add_listing(conn, {"t.bin": (len(data), multipart_etag(data, 10 * MiB), None)})
+    assert run(conn, root).counts["match"] == 1
+    assert proofs(conn)[("t.bin", "t.bin")][1] == 10 * MiB
+
+
+def test_odd_whole_mib_part_size_is_derived_from_size_and_count():
+    # 7 MiB parts of a 20 MiB object: 3 parts; ceil(20/3) = 7 MiB is a candidate
+    assert 7 * MiB in E.candidate_part_sizes(20 * MiB, 3)
+
+
+def test_name_only_pairing_never_says_different(conn, local, dbpath, capsys):
+    data = blob("a", 40_000)
+    root = local({"old/a.bin": data})
+    add_listing(conn, {"2019/a.bin": (len(data), md5_hex(b"other"), None)})
+    res = run(conn, root)
+    assert res.counts == {"match": 0, "unknown": 1, "different": 0}
+    assert proofs(conn)[("old/a.bin", "2019/a.bin")][0] == "unknown"
+    args = ["--db", str(dbpath), "prove", "disk", "--against", LISTING, "--mount", str(root)]
+    conn.execute("DELETE FROM etag_proofs")
+    conn.commit()
+    with pytest.raises(SystemExit) as ex:
+        cli.main(args)
+    assert ex.value.code == 0
+
+
+def test_uppercase_listed_etag_proves_and_is_stored_as_listed(conn, local):
+    data = blob("u", 40_000)
+    root = local({"u.bin": data})
+    listed = md5_hex(data).upper()
+    add_listing(conn, {"u.bin": (len(data), listed, None)})
+    assert run(conn, root).counts["match"] == 1
+    assert proofs(conn)[("u.bin", "u.bin")][2] == listed
+    assert DB.etag_proofs(conn, [LISTING]) == {("disk", "u.bin"): (LISTING, "u.bin")}
+    assert run(conn, root).cached == 1  # the cache check ignores case too
+
+
+def test_commits_after_each_file(conn, local, monkeypatch):
+    a, b = blob("a", 30_000), blob("b", 31_000)
+    root = local({"a.bin": a, "b.bin": b})
+    add_listing(conn, {"a.bin": (len(a), md5_hex(a), None), "b.bin": (len(b), md5_hex(b), None)})
+    seen = []
+    real = E.digest_file
+
+    def spy(*args, **kw):
+        seen.append(conn.in_transaction)  # nothing pending from the previous file
+        return real(*args, **kw)
+
+    monkeypatch.setattr(E, "digest_file", spy)
+    run(conn, root)
+    assert seen == [False, False]
+
+
+def test_stored_full_hash_conflict_is_warned_and_kept(conn, local):
+    data = blob("a", 40_000)
+    root = local({"a.bin": data})
+    add_listing(conn, {"a.bin": (len(data), md5_hex(data), None)})
+    conn.execute("UPDATE files SET full_hash = 'old' WHERE drive_name = 'disk'")
+    conn.commit()
+    logs = []
+    res = E.prove_drive(conn, "disk", str(root), LISTING, log=logs.append)
+    assert res.hash_conflicts == 1 and any("differs from the stored" in m for m in logs)
+    assert (
+        conn.execute("SELECT full_hash FROM files WHERE drive_name='disk'").fetchone()[0] == "old"
+    )
+    assert res.counts["match"] == 1
+
+
+def test_sse_hint_after_many_mismatches_and_no_match(conn, local, dbpath, capsys):
+    spec = {f"f{i}.bin": blob(str(i), 20_000 + i) for i in range(10)}
+    root = local(spec)
+    add_listing(conn, {k: (len(v), md5_hex(b"kms" + k.encode()), None) for k, v in spec.items()})
+    args = ["--db", str(dbpath), "prove", "disk", "--against", LISTING, "--mount", str(root)]
+    with pytest.raises(SystemExit) as ex:
+        cli.main(args)
+    assert ex.value.code == 1
+    assert "SSE-KMS" in capsys.readouterr().err
+
+
+def test_no_sse_hint_when_something_matches(conn, local, capsys):
+    spec = {f"f{i}.bin": blob(str(i), 20_000 + i) for i in range(10)}
+    root = local(spec)
+    objs = {k: (len(v), md5_hex(b"x" + k.encode()), None) for k, v in spec.items()}
+    objs["f0.bin"] = (len(spec["f0.bin"]), md5_hex(spec["f0.bin"]), None)
+    add_listing(conn, objs)
+    res = run(conn, root)
+    assert res.counts["different"] == 9 and not res.sse_hint

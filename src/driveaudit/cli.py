@@ -16,8 +16,8 @@ from .config import Settings, load_settings
 from .dedupe import find_duplicates
 from .dedupe import render_json as dedupe_json
 from .dedupe import render_text as dedupe_text
-from .listing import FORMATS, import_listing, parse_time
 from .etag import prove_drive
+from .listing import FORMATS, import_listing, parse_time
 from .matching import Evidence
 from .plan import (
     build_plan,
@@ -203,6 +203,7 @@ def cmd_prove(args, s: Settings) -> int:
                     "unreadable": res.unreadable,
                     "bytes_read": res.bytes_read,
                     "stopped_early": res.stopped_early,
+                    "hash_conflicts": res.hash_conflicts,
                     "files": [
                         {
                             "result": r,
@@ -226,6 +227,7 @@ def cmd_prove(args, s: Settings) -> int:
                 f"· skipped {res.no_object + res.changed + res.unreadable:,} "
                 f"({res.no_object:,} no same-size object, {res.changed:,} changed, "
                 f"{res.unreadable:,} unreadable) · already proven {res.cached:,}"
+                + (f" · stored hash conflicts {res.hash_conflicts:,}" if res.hash_conflicts else "")
             )
             print(f"read {fmt_bytes(res.bytes_read)} from {args.drive}; nothing was downloaded")
             print(
@@ -239,6 +241,13 @@ def cmd_prove(args, s: Settings) -> int:
             f"DIFFERENT: {res.counts['different']:,} files have a plain-MD5 ETag that does not "
             "match their content (the object differs, or it is SSE-KMS/SSE-C encrypted, whose "
             "ETag is not an MD5). Use --list different.",
+            file=sys.stderr,
+        )
+    if res.sse_hint:
+        print(
+            "hint: many plain-MD5 ETags differ and none match. This bucket probably uses SSE-KMS "
+            "or SSE-C, whose ETags are not MD5s of the content, so these mismatches may not mean "
+            "the bytes differ.",
             file=sys.stderr,
         )
     if res.stopped_early:

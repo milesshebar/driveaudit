@@ -7,13 +7,13 @@
   holds no credentials and never writes to a drive or bucket.
 - Catalog schema 2 (migrates automatically, in place): drive `kind` (`drive` or `listing`), listing time
   and format, an `is_offsite` flag (reserved), per-object `etag`, `storage_class` and `md5`, and an
-  `etag_proofs` table (reserved). Existing entries read as plain drives. A catalog written by this version
+  `etag_proofs` table (written by `prove`). Existing entries read as plain drives. A catalog written by this version
   is refused by 1.0.0.
 - A listing that cannot be trusted to be the whole bucket (unparseable file, leftover pagination token,
   keys outside the location, no objects, or under half the previous import) is stored as incomplete, keeps
   the earlier rows, and is a blocker in `reconcile`; it is never read as an empty bucket.
 - Matches against a listing are `name_size` only. Evidence level `etag` (between `probable` and
-  `verified`) is reserved for later; nothing produces it yet.
+  `verified`) comes from `prove` only (see below).
 - `hash`, `verify`, `watch`, `reconcile --live`, overlap detection, `dedupe`, `plan`, `catalog`, `drives`
   and `mark` understand listings: listings are never hashed, verified or treated as mounted volumes;
   `reconcile --live` reports "needs a newer listing"; listings overlap by bucket and prefix, never by
@@ -31,6 +31,10 @@
 - New evidence level `etag`, between `probable` and `verified`; results are `match`, `unknown` (multipart
   mismatch under guessed layouts, non-MD5 ETags such as SSE-KMS) and `different` (plain MD5 mismatch).
   Never labeled "verified". An rclone listing's reported MD5 is compared the same way (mismatch: unknown).
+- `different` needs the same key and size; a name-and-size pairing that mismatches is `unknown`. ETags are
+  compared ignoring case and stored as listed. Part sizes also include 10, 20 and 25 MiB and the smallest
+  whole-MiB size for N parts. Proofs commit per file; a stored full hash that disagrees with the fresh
+  SHA-256 is warned about and kept; ten or more mismatches with no match hint at SSE-KMS/SSE-C.
 
 ## 1.0.0
 
