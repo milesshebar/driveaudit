@@ -455,7 +455,10 @@ def test_a_later_name_only_prove_never_erases_a_different(conn, usb, uploaded):
     assert not again.passed()
 
 
-def test_rclone_listing_md5_match_is_labeled_and_size_only_is_warned(conn, usb, uploaded):
+def test_rclone_listing_md5_match_is_labeled_and_size_only_is_warned(conn, usb):
+    # the plan saw the destination (empty at these keys) in a fresh listing
+    add_listing(conn, "before", "s3://example-bucket", {}, taken=time.time() - 60)
+    uploaded = build_bucket_plan(conn, ["usb"], ["nas"], DEST, dest_listing="before")
     add_listing(
         conn,
         "fresh",
@@ -594,3 +597,38 @@ def test_cli_bucket_only_flags_need_a_bucket(tmp_path, monkeypatch, capsys):
     )
     assert code == 2 and "inside a cataloged drive" in err
     assert not (tmp_path / "usb" / "lists").exists()
+
+
+def test_rclone_size_match_without_a_fresh_plan_listing_fails(conn, usb, uploaded):
+    # no destination listing at plan time: an old same-size object at the key, skipped by
+    # rclone --ignore-existing, looks exactly like an upload in an rclone listing
+    add_listing(
+        conn,
+        "fresh",
+        "s3://example-bucket",
+        {
+            "rescued/usb/dir/b.mov": (200_000, "STANDARD", ""),
+            "rescued/usb/c.mov": (150_000, "STANDARD", ""),
+            "rescued/usb/small.txt": (4, "STANDARD", md5(b"tiny")),
+        },
+        fmt="rclone",
+    )
+    res = verify_upload(conn, uploaded, "fresh")
+    assert {i.result for i in res.items} == {"pre_existing"} and not res.passed()
+    assert "may have been there before the plan" in render_verify_text(res)
+    res = verify_upload(conn, uploaded, "fresh", prove=True, log=lambda *_: None)
+    assert {i.path: i.result for i in res.items}["small.txt"] == "etag"
+
+
+def test_rclone_size_match_with_a_stale_plan_listing_fails(conn, usb):
+    add_listing(conn, "before", "s3://example-bucket", {}, taken=time.time() - 3 * 86400)
+    plan = build_bucket_plan(conn, ["usb"], ["nas"], DEST, dest_listing="before")
+    add_listing(
+        conn,
+        "fresh",
+        "s3://example-bucket",
+        {"rescued/usb/c.mov": (150_000, "STANDARD", "")},
+        fmt="rclone",
+    )
+    by = {i.path: i.result for i in verify_upload(conn, plan, "fresh").items}
+    assert by["c.mov"] == "pre_existing"

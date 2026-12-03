@@ -469,7 +469,7 @@ blocker) whose location covers the destination. For each planned file it reports
 |---|---|
 | `etag` | the object is at its planned key with the planned size, and a valid etag proof says the source file's recomputed S3 ETag equals the listed one (for an rclone listing: the MD5 rclone reported, labeled as such) |
 | `size_only` | the object is there with the planned size; nothing confirms the content (labeled "size only" in the result) |
-| `pre_existing` | the object has the planned size but was there before the plan (the plan found it, or its last-modified time in an `aws s3api` listing is earlier than the plan), and no ETag proof shows it is this file: this upload did not write it |
+| `pre_existing` | the object has the planned size but was, or may have been, there before the plan (the plan found it; its last-modified time in an `aws s3api` listing is earlier than the plan; or, with an rclone listing, the plan had no destination listing at most a day old to show the key was empty), and no ETag proof shows it is this file: this upload may not have written it |
 | `missing` | no object at the planned key |
 | `size_mismatch` | an object of another size is at the key |
 | `etag_different` | a plain-MD5 ETag at the key differs from the source file's MD5 (a bad upload, a changed source, or SSE-KMS/SSE-C) |
@@ -485,9 +485,12 @@ stores the proofs, so a later run without `--prove` still sees them. A proof cou
 file has the size and mtime it was planned with and the listed object is unchanged. Without `--prove`,
 proofs already made with `prove` against this listing count.
 
-An rclone listing shows each file's modification time, not its upload time, so with one a size-only object
-that was already there cannot be told apart from an upload; `verify-upload` warns, and `--prove` or an
-`aws s3api` listing settles it. A later `prove` run that pairs the same file and object by name only never
+An rclone listing shows each file's modification time, not its upload time, so with one a size match counts
+as `size_only` only when the plan had a destination listing at most a day old that did not show the key;
+otherwise it is `pre_existing` and fails. Even then, an object put at the key after that listing cannot be
+told apart from an upload, so `verify-upload` warns; `--prove` or an `aws s3api` listing settles it. The
+check that a listing was taken after the plan uses the listing file's modification time when the listing
+carries no time of its own: import the file the listing command wrote, not a copy. A later `prove` run that pairs the same file and object by name only never
 replaces a same-key `different` with `unknown`.
 
 Exit code `0` when every planned file is there with the right size and class and nothing is missing,

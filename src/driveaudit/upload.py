@@ -481,6 +481,13 @@ def verify_upload(
     # aws s3api lists the upload time; rclone lists the file's modification time instead
     upload_times = row["listing_format"] == "s3api"
     plan_second_ns = int(plan.created) * 1_000_000_000
+    # Without upload times, a size match says the key was empty before only when the plan
+    # itself saw the destination, in a listing at most a day older than the plan.
+    absent_at_plan = (
+        plan.dest_listing is not None
+        and plan.dest_listing_time is not None
+        and plan.created - plan.dest_listing_time <= 86400
+    )
     if prove:
         _prove(conn, plan, listing, location, objects, res, mounts or {}, part_size, log)
     proofs = {
@@ -523,10 +530,15 @@ def verify_upload(
                     before = "it was already there when the plan was made"
                 elif upload_times and obj["mtime_ns"] < plan_second_ns:
                     before = "its last-modified time is before the plan was made"
+                elif not upload_times and not absent_at_plan:
+                    before = (
+                        "an rclone listing has no upload times and the plan had no fresh "
+                        "destination listing, so it may have been there before the plan"
+                    )
                 if before:
                     item.result = "pre_existing"
                     item.note = (
-                        f"{before}, so this upload did not write it; only an ETag proof "
+                        f"{before}, so this upload may not have written it; only an ETag proof "
                         "(--prove) shows it holds this file"
                     )
         if expected:
@@ -536,9 +548,10 @@ def verify_upload(
                 item.wrong_class = True
     if not upload_times and res.count("size_only"):
         res.warnings.append(
-            "an rclone listing shows file modification times, not upload times, so a size-only "
-            "object that was already at its key before the plan cannot be told apart from an "
-            "upload: prove them (--prove) or check with an aws s3api listing"
+            "an rclone listing shows file modification times, not upload times: size-only "
+            "objects pass only because the plan's destination listing did not show their keys; "
+            "an object put there after that listing cannot be told apart from an upload. Prove "
+            "them (--prove) or check with an aws s3api listing"
         )
     if res.class_unlisted:
         res.warnings.append(
@@ -555,7 +568,7 @@ _LABELS = {
     "size_mismatch": ("SIZE MISMATCH", "an object is there with another size"),
     "pre_existing": (
         "PRE-EXISTING",
-        "same size, but the object predates the plan and its content is not proven",
+        "same size, but the object predates the plan (or may) and its content is not proven",
     ),
     "etag_different": (
         "ETAG DIFFERENT",

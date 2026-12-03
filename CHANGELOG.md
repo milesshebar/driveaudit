@@ -64,7 +64,8 @@
   `--dest-listing` picks the listing; without one, conflicts are reported as unknown. An incomplete
   destination listing is a blocker.
 - `verify-upload PLAN --against LISTING`: per planned file `etag`, `size_only`, `missing`,
-  `size_mismatch`, `pre_existing` (same size but already there before the plan, and not ETag-proven),
+  `size_mismatch`, `pre_existing` (same size but already there before the plan, or, with an rclone listing and no
+  fresh destination listing at plan time, possibly there; and not ETag-proven),
   `etag_different` or `not_uploaded`, plus wrong storage class. Size-only results are
   labeled as such; `--require-etag` fails on them; `--prove` reads the sources and stores ETag proofs for
   exactly the planned keys. A listing older than the plan, or incomplete, is a blocker.
