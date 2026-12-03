@@ -451,3 +451,48 @@ def test_incomplete_walk_sweeps_nothing(tmp_path, conn, cat):
     assert not res.complete and res.removed == 0
     names = {r["rel_path"] for r in conn.execute("SELECT rel_path FROM files")}
     assert "gone.txt" in names  # unconfirmed, so kept; the drive is marked incomplete
+
+
+class _FlakyWal:
+    """Stands in for a connection whose switch to WAL reports "locked" a few times."""
+
+    def __init__(self, fails, message="database is locked"):
+        self.fails, self.message, self.calls = fails, message, 0
+
+    def execute(self, sql):
+        import sqlite3
+
+        assert sql == "PRAGMA journal_mode = WAL"
+        self.calls += 1
+        if self.calls <= self.fails:
+            raise sqlite3.OperationalError(self.message)
+        return self
+
+    def fetchone(self):
+        return ("wal",)
+
+
+def test_switch_to_wal_retries_a_lock_that_skips_the_busy_timeout():
+    # The rollback-to-WAL switch can report "locked" at once when several connections convert
+    # a legacy catalog together; it is retried rather than failing the whole command.
+    conn = _FlakyWal(fails=3)
+    DB._enable_wal(conn, timeout=5)
+    assert conn.calls == 4
+
+
+def test_switch_to_wal_gives_up_after_the_timeout():
+    import sqlite3
+
+    conn = _FlakyWal(fails=10**6)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        DB._enable_wal(conn, timeout=0.05)
+    assert conn.calls > 1
+
+
+def test_switch_to_wal_does_not_retry_other_errors():
+    import sqlite3
+
+    conn = _FlakyWal(fails=1, message="disk I/O error")
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        DB._enable_wal(conn, timeout=5)
+    assert conn.calls == 1

@@ -92,6 +92,30 @@ class CatalogError(Exception):
     """A problem the user should read about, not a traceback."""
 
 
+_BUSY_TIMEOUT = 60.0  # seconds a connection waits for another one's lock
+
+
+def _enable_wal(conn: sqlite3.Connection, timeout: float = _BUSY_TIMEOUT) -> None:
+    """Switch the catalog to WAL, retrying while other connections hold it.
+
+    Converting a rollback-journal catalog (any v1 file) to WAL needs an exclusive lock, and
+    when several connections open it at once SQLite can report "database is locked" for that
+    switch without waiting out the busy timeout. Retry for as long as the timeout would have
+    waited; any other error, or still locked after that, is raised.
+    """
+    deadline = time.monotonic() + timeout
+    delay = 0.005
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or time.monotonic() >= deadline:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, 0.1)
+
+
 @contextmanager
 def connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
     p = Path(db_path)
@@ -99,7 +123,7 @@ def connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
         p.parent.mkdir(parents=True, mode=0o700)  # the catalog lists every path on every drive
     old_umask = os.umask(0o077)  # new DB / WAL / SHM files are created owner-only
     try:
-        conn = sqlite3.connect(str(p), timeout=60)
+        conn = sqlite3.connect(str(p), timeout=_BUSY_TIMEOUT)
         conn.execute("PRAGMA schema_version").fetchone()  # force the file into existence
     finally:
         os.umask(old_umask)
@@ -110,7 +134,7 @@ def connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
             raise CatalogError(
                 f"{p} was written by a newer driveaudit (schema {version} > {SCHEMA_VERSION})"
             )
-        conn.execute("PRAGMA journal_mode = WAL")
+        _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA)

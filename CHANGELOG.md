@@ -33,6 +33,9 @@
   `etag` key in `counts` (additive; always present).
 - `offsite`: a source with no files is a blocker; the archive warning and `archive` totals count proven
   files only, with separate `unproven_*` figures; a source that is also an offsite target gets a hint.
+- Fix: opening a 1.0.0 (rollback-journal) catalog from several processes at once could fail with
+  "database is locked" while switching it to WAL, because SQLite can refuse that switch without
+  waiting out the busy timeout. The switch is now retried for up to the same 60 seconds.
 
 ### ETag proofs
 
