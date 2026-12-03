@@ -5,6 +5,9 @@ Evidence levels, strongest first:
     verified   same size and same full SHA-256 (both hashed over the whole file)
     probable   same size and same partial hash (first + last 8 KiB), full hash missing on at
                least one side. Files differing only in the middle also look like this.
+    etag       a local file's recomputed S3 ETag equals the ETag in a bucket listing. Recorded
+               by the etag proof step, never produced by compare() or ReferenceIndex; it is
+               labeled "etag", never "verified", and ranks below verified.
     name_size  same size and same (Unicode-normalized) file name, no usable hashes.
                Nothing more than a hint.
     none       anything else. A size match alone is never a match.
@@ -25,7 +28,8 @@ class Evidence(IntEnum):
     NONE = 0
     NAME_SIZE = 1
     PROBABLE = 2
-    VERIFIED = 3
+    ETAG = 3
+    VERIFIED = 4
 
     @property
     def label(self) -> str:

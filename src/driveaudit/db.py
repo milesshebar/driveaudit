@@ -9,7 +9,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS drives (
@@ -58,6 +58,35 @@ CREATE INDEX IF NOT EXISTS idx_files_partial ON files(file_size, partial_hash) W
 CREATE INDEX IF NOT EXISTS idx_files_full    ON files(file_size, full_hash)    WHERE full_hash    IS NOT NULL;
 """
 
+# Schema v2 additions, applied by ALTER so a v1 catalog and a fresh one take the same path.
+# Every v1 row reads as a plain drive (kind 'drive'); the listing columns are NULL for drives.
+_V2_DRIVE_COLUMNS = (
+    ("kind", "TEXT NOT NULL DEFAULT 'drive'"),  # 'drive' | 'listing'
+    ("listing_time", "REAL"),  # when the listing was taken; listings only
+    ("listing_format", "TEXT"),  # 's3api' | 'rclone'; listings only
+    ("is_offsite", "INTEGER NOT NULL DEFAULT 0"),
+)
+_V2_FILE_COLUMNS = (
+    ("etag", "TEXT"),  # listing objects only, without surrounding quotes, as listed
+    ("storage_class", "TEXT"),  # listing objects only; NULL if not listed
+    ("md5", "TEXT"),  # listing objects only: MD5 the listing tool reported (lowercase hex)
+)
+_ETAG_PROOFS = """
+CREATE TABLE IF NOT EXISTS etag_proofs (
+    local_drive     TEXT    NOT NULL,
+    local_rel       TEXT    NOT NULL,
+    local_size      INTEGER NOT NULL,
+    local_mtime_ns  INTEGER NOT NULL,
+    listing_drive   TEXT    NOT NULL,
+    listing_rel     TEXT    NOT NULL,
+    etag            TEXT    NOT NULL,
+    result          TEXT    NOT NULL CHECK (result IN ('match', 'unknown', 'different')),
+    part_size       INTEGER,
+    checked_at      REAL    NOT NULL,
+    PRIMARY KEY (local_drive, local_rel, listing_drive, listing_rel)
+);
+"""
+
 
 class CatalogError(Exception):
     """A problem the user should read about, not a traceback."""
@@ -91,6 +120,14 @@ def connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
             conn.execute("ALTER TABLE drives ADD COLUMN root_ino INTEGER")
         if "cross_devices" not in have:
             conn.execute("ALTER TABLE drives ADD COLUMN cross_devices INTEGER NOT NULL DEFAULT 0")
+        for table, cols in (("drives", _V2_DRIVE_COLUMNS), ("files", _V2_FILE_COLUMNS)):
+            have_cols = {
+                r[0] for r in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))
+            }
+            for col, decl in cols:
+                if col not in have_cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        conn.execute(_ETAG_PROOFS)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
         yield conn
@@ -172,9 +209,42 @@ def forget_drive(conn: sqlite3.Connection, name: str) -> None:
     """Remove a drive from the catalog (the catalog only; the drive itself is never touched)."""
     conn.execute("DELETE FROM files WHERE drive_name = ?", (name,))
     conn.execute("DELETE FROM walk_errors WHERE drive_name = ?", (name,))
+    conn.execute("DELETE FROM etag_proofs WHERE local_drive = ? OR listing_drive = ?", (name, name))
     conn.execute("DELETE FROM drives WHERE drive_name = ?", (name,))
     conn.commit()
     conn.execute("VACUUM")  # actually drop the forgotten paths from the file
+
+
+def is_listing(row: sqlite3.Row | None) -> bool:
+    """True for a bucket listing (read-only snapshot of a bucket), False for a mounted drive."""
+    return row is not None and row["kind"] == "listing"
+
+
+def etag_proofs(
+    conn: sqlite3.Connection, listing_names: Iterable[str]
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """(local_drive, local_rel) -> (listing_drive, listing_rel) for proofs with result 'match'
+    that are still valid: the local files row still has local_size/local_mtime_ns, and the listing
+    files row still exists with the same etag and size. Stale or non-match rows are ignored."""
+    names = list(listing_names)
+    if not names:
+        return {}
+    marks = ",".join("?" * len(names))
+    rows = conn.execute(
+        f"""SELECT p.local_drive, p.local_rel, p.listing_drive, p.listing_rel
+            FROM etag_proofs p
+            JOIN files l ON l.drive_name = p.local_drive AND l.rel_path = p.local_rel
+                        AND l.file_size = p.local_size AND l.mtime_ns = p.local_mtime_ns
+            JOIN files o ON o.drive_name = p.listing_drive AND o.rel_path = p.listing_rel
+                        AND o.etag = p.etag AND o.file_size = p.local_size
+            WHERE p.result = 'match' AND p.listing_drive IN ({marks})
+            ORDER BY p.listing_drive, p.listing_rel""",
+        names,
+    )
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for r in rows:
+        out.setdefault((r[0], r[1]), (r[2], r[3]))
+    return out
 
 
 def refresh_totals(conn: sqlite3.Connection, name: str, *, commit: bool = True) -> None:
