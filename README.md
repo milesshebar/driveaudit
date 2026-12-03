@@ -10,6 +10,7 @@ You have a shelf of old drives and a NAS, and you want to know which of those dr
 
 - **Catalogs** each drive into one SQLite file (a metadata walk; by default SHA-256 hashing only for files that could be duplicates), and can `watch` for drives as you plug them in.
 - **Reconciles** any drive against a source of truth such as your NAS, with evidence tiers: `verified` (full SHA-256), `probable` (first + last 8 KiB only) or `name_size` (a hint). Only `verified` counts as covered unless you say otherwise.
+- **Answers "what still needs offsite?"** Give a drive or an imported bucket listing the offsite role, and `offsite` tells you, for every file on the source of truth, whether it is proven offsite, only listed offsite, or not offsite at all.
 - **Finds duplicates** across all cataloged drives.
 - **Plans copies** for what exists only on the old drive (writes rsync lists; you run the copy), then **verifies** the finished copy, and re-checks a drive against its catalog entry before you trust it.
 - **Imports bucket listings** (a file you made with `aws s3api` or `rclone`) so a bucket can sit in the catalog beside your drives as a read-only entry. It never contacts a bucket.
@@ -172,23 +173,79 @@ for the terminal to read removable volumes the first time.
 
 | command | what it does |
 |---|---|
-| `catalog PATH [--name N] [--reference] [--hash]` | walk a mounted drive (or any folder) into the catalog |
+| `catalog PATH [--name N] [--reference] [--offsite] [--hash]` | walk a mounted drive (or any folder) into the catalog |
 | `import-listing FILE --name N --location s3://BUCKET[/PREFIX] [--format s3api\|rclone\|auto] [--listing-time ISO8601] [--allow-shrink]` | import a bucket listing file as a read-only catalog entry (never contacts the bucket) |
 | `hash [DRIVE]` | hash duplicate candidates on mounted drives (partial pass on all, then full) |
 | `watch` | catalog volumes as they appear |
 | `drives` / `status` | list cataloged drives and listings: kind, role, age (listing age for listings), location, incomplete/unreadable, hashing pending |
-| `mark NAME [--no-reference]` | declare (or un-declare) a drive as a source of truth |
+| `mark NAME [--reference\|--no-reference] [--offsite\|--no-offsite]` | set or clear a drive's roles: source of truth, offsite (bare `mark NAME` means `--reference`) |
+| `offsite [--source N...] [--min-evidence etag] [--list KIND [-0]] [--format json]` | what on the source of truth is proven offsite, only listed, or missing |
 | `dedupe [--weak] [--format json]` | duplicate groups across and within drives, by evidence level |
-| `reconcile DRIVE [--against N] [--min-evidence probable] [--live] [--list KIND [-0]]` | what exists only on this drive |
-| `plan DRIVE... --dest DIR [--output plan.json] [--export-lists DIR]` | copy plan + rsync lists (never copies) |
+| `reconcile DRIVE [--against N] [--min-evidence etag\|probable] [--live] [--list KIND [-0]]` | what exists only on this drive |
+| `plan DRIVE... --dest DIR [--min-evidence etag\|probable] [--output plan.json] [--export-lists DIR]` | copy plan + rsync lists (never copies) |
 | `prove DRIVE --against LISTING [--part-size N] [--list unknown\|different\|match] [--format json]` | prove local files against the S3 ETags of an imported listing (see "ETag proof") |
 | `verify DRIVE [--deep]` | re-check a mounted drive against its catalog entry |
 | `verify-copy plan.json [--quick]` | check a finished copy against its plan |
 | `forget NAME` | drop a drive from the **catalog** (never touches the drive) |
 | `config` | show effective settings |
 
-Exit codes: `0` ok · `1` the check found something (`reconcile` not fully covered, `verify` /
-`verify-copy` differences, incomplete `catalog`, `prove` found a `different` file) · `2` error · `130` interrupted.
+Exit codes: `0` ok · `1` the check found something (`reconcile` not fully covered, `offsite` anything not
+proven offsite, `verify` / `verify-copy` differences, incomplete `catalog`, `prove` found a `different`
+file) · `2` error · `130` interrupted.
+
+## Offsite: what still needs offsite?
+
+`mark NAME --offsite` (or `--offsite` on `catalog` or `import-listing`) gives a cataloged drive or an imported bucket listing the **offsite role**. Roles are independent flags: a drive can be a source of truth (`--reference`), offsite, both, or neither (`drives` shows `reference+offsite`). `mark NAME` with no flag still means `--reference`; `--no-offsite` clears the role. `offsite` then reports on the files of the source drives (reference drives, or `--source NAME`, repeatable) against every offsite target:
+
+- **proven offsite**: the best evidence on an offsite target is `verified` (a full SHA-256 match against an offsite drive) or `etag` (a valid etag proof against a listing: the local file's recomputed S3 ETag equals the listed one; recorded by the etag step and read only while the local file and the listed object are unchanged). The label is always shown; `etag` is never called `verified`. `--min-evidence verified` counts only `verified` as proven (etag then reads as unproven); `--min-evidence probable` also accepts a head+tail match.
+- **listed offsite but unproven**: only `name_size` (or `probable` or `etag` below the bar). `name_size` never counts as covered: a listing has no hash, so a same-name, same-size object is a hint, not a copy.
+- **not offsite**: no match on any offsite target.
+
+A drive that is both source and offsite does not cover itself: for its own files it is never a target, though it can be a target for another source. Each file is attributed to the target holding its best match, so the per-target numbers add up to the files matched, not to what a target holds in all.
+
+```text
+$ driveaudit offsite
+OFFSITE  nas  against  cold, example-bucket
+======================================================================
+files: 5  (14.6 KB)   required evidence for proven: etag
+
+  PROVEN OFFSITE            3 files     7.8 KB
+      verified              1 files   1000.0 B   full SHA-256 identical on an offsite drive
+      etag                  2 files     6.8 KB   S3 ETag recomputed from the local file equals the listed ETag (not SHA-256)
+  LISTED, UNPROVEN          1 files     2.0 KB   listed on an offsite target, not proven
+      name_size             1 files     2.0 KB   same name and size only; nothing confirms the content
+  NOT OFFSITE               1 files     4.9 KB   no match on any offsite drive or listing
+
+Offsite targets (source files whose best match is there):
+  cold (drive): 1 files 1000.0 B  [proven 1, unproven 0]
+  example-bucket (listing): 3 files 8.8 KB  [proven 2, unproven 1]
+
+Storage classes of matched objects:
+  DEEP_ARCHIVE               1 files     3.9 KB  (needs restore)
+  STANDARD                   2 files     4.9 KB
+
+  ! source 'nas' was cataloged 0.0 hours ago
+  ! offsite drive 'cold' was cataloged 0.0 hours ago
+  ! listing 'example-bucket' was taken 2.0 days ago
+  ! 1 files (3.9 KB) are offsite only in an archive storage class (DEEP_ARCHIVE, GLACIER): they count as offsite but need a restore before anyone can read them
+  ! note: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read as unknown: ...
+
+RESULT: NOT all proven offsite - 2 files (6.8 KB) still need attention.
+
+List them: driveaudit offsite --list proven|unproven|missing  [-0]
+```
+
+`--list proven|unproven|missing` prints paths (control characters shown escaped; `-0` prints raw NUL-separated paths for `xargs -0`); with more than one source each line is `NAME:path`. Exit code `1` when any file is not proven offsite or there is a blocker.
+
+**Storage classes.** Each matched object's storage class is shown. `GLACIER` and `DEEP_ARCHIVE` objects count as offsite but carry a warning with counts and bytes: nobody can read them until they are restored. `GLACIER_IR` (instant retrieval) and the other classes are readable and get no warning. A file that also has a readable copy at the same evidence level is not flagged. Intelligent-Tiering archive tiers do not show in a listing's storage class, so they are not detected.
+
+**Blockers and warnings.** An incomplete or untrusted listing is a blocker (a failed listing is never an empty bucket), as are an incomplete source or offsite drive catalog and a source and an offsite drive that overlap. Warnings (not blockers): catalogs and listings older than 30 days are marked `STALE`, entries skipped on a source (symlinks, skip rules) are outside the report, and the age of every input is printed.
+
+**Encrypted or opaque backup repositories read as unknown.** restic, Borg, Kopia, Arq, Duplicacy, rclone crypt and the like store files in a form driveaudit cannot see inside, so a file backed up only there shows up here as "not offsite" or "unproven". "No match" in that case means unknown, not "not offsite"; the report prints a note to that effect whenever it reports files that are not proven.
+
+`--format json` prints, with the top-level keys `sources`, `targets` (per target: `kind`, `holds`, `proven`, `unproven`, each `{files, bytes}`), `required_evidence`, `all_proven`, `answers` (`proven`, `unproven`, `missing`, each `{files, bytes, by_evidence: {verified|etag|probable|name_size: {files, bytes}}}`), `storage_classes`, `archive` (`classes`, `files`, `bytes`), `warnings`, `blockers` and `notes`; `--include-files` adds `files`, one row per source file with `answer`, `evidence`, `match` (target, path, storage class) and `archive`.
+
+`reconcile` and `plan` still pool every reference and still require `verified` to retire a drive. `--min-evidence etag` is accepted there too: a valid etag proof against a reference listing then lifts a file to `etag`. Without it etag proofs never count as covered (`reconcile` says how many it ignored).
 
 ## Configuration
 
@@ -274,9 +331,9 @@ drive you are cataloging and silently exclude its files). The config in use is p
 | level | meaning | counts as "covered"? |
 |---|---|---|
 | `verified` | same size **and** same full SHA-256 | yes (default) |
+| `etag` | a local file's recomputed S3 ETag equals the ETag of a listed object, written by `prove` (see "ETag proof"; not a SHA-256 match, never called `verified`) | in `offsite`; in `reconcile`/`plan` only with `--min-evidence etag` |
 | `probable` | same size and same partial hash: SHA-256 of the first 8 KiB + last 8 KiB (whole file if ≤ 16 KiB) | only with `--min-evidence probable` |
 | `name_size` | same size and same Unicode-normalized file name, no hashes | never |
-| `etag` | the local file's recomputed S3 ETag equals the ETag of a listed object (see "ETag proof"); never called `verified` | no (only where a command is told to accept it) |
 | none | everything else; a size match alone is never a match | never |
 
 If both files have a full hash and they differ, they are different, whatever else agrees.
@@ -356,7 +413,8 @@ What `etag` evidence means, and does not:
 cataloged, unreadable), plus the bytes read. Exit `1` if any file is `different` (also printed on
 stderr), `0` otherwise: `unknown` is a normal outcome. The local drive must be mounted; the same
 root and volume checks as `hash` apply. `--list RESULT` prints the local path and object key of one
-group. `reconcile` and `plan` do not count `etag` evidence.
+group. `offsite` counts `etag` evidence as proven (labeled `etag`); `reconcile` and `plan` count it only
+with `--min-evidence etag`.
 
 ## Privacy
 

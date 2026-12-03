@@ -6,7 +6,7 @@
   `rclone lsjson -R --hash`) as a read-only catalog entry. driveaudit still never contacts a bucket,
   holds no credentials and never writes to a drive or bucket.
 - Catalog schema 2 (migrates automatically, in place): drive `kind` (`drive` or `listing`), listing time
-  and format, an `is_offsite` flag (reserved), per-object `etag`, `storage_class` and `md5`, and an
+  and format, an `is_offsite` flag , per-object `etag`, `storage_class` and `md5`, and an
   `etag_proofs` table (written by `prove`). Existing entries read as plain drives. A catalog written by this version
   is refused by 1.0.0.
 - A listing that cannot be trusted to be the whole bucket (unparseable file, leftover pagination token,
@@ -21,6 +21,15 @@
   (`--dest s3://...`) and a listing as a source.
 - Docs: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read
   as unknown, since driveaudit cannot see inside them.
+- Offsite role: `mark NAME --offsite` / `--no-offsite`, `catalog --offsite`, `import-listing --offsite`; `drives` shows the role.
+- `offsite`: for every file on the source of truth, proven offsite (`verified` or `etag`, always
+  labeled), listed offsite but unproven (`name_size` never counts), or not offsite. Per-target and
+  per-storage-class totals; `GLACIER` and `DEEP_ARCHIVE` count as offsite with a restore warning;
+  incomplete or untrusted listings are blockers; stale inputs, skipped entries and overlap warn;
+  `--list proven|unproven|missing [-0]`, `--format json`. Encrypted or opaque backup repositories
+  (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read as unknown, and the report says so.
+- `reconcile` and `plan` accept `--min-evidence etag`; the default stays `verified`, and etag proofs
+  count only at that bar.
 
 ### ETag proofs
 

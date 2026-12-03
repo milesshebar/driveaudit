@@ -19,6 +19,10 @@ from .dedupe import render_text as dedupe_text
 from .etag import prove_drive
 from .listing import FORMATS, import_listing, parse_time
 from .matching import Evidence
+from .offsite import list_paths as offsite_list
+from .offsite import offsite_report
+from .offsite import render_json as offsite_json
+from .offsite import render_text as offsite_text
 from .plan import (
     build_plan,
     plan_from_json,
@@ -68,6 +72,9 @@ def _emit(text: str, args: argparse.Namespace, conn) -> None:
     print(f"wrote {path}")
 
 
+_BARS = {"verified": Evidence.VERIFIED, "probable": Evidence.PROBABLE, "etag": Evidence.ETAG}
+
+
 # --- commands -------------------------------------------------------------------------------
 
 
@@ -92,6 +99,8 @@ def cmd_catalog(args, s: Settings) -> int:
             allow_overlap=args.allow_overlap,
             db_path=s.db,
         )
+        if args.offsite:
+            DB.set_offsite(conn, res.drive_name, True)
     return 0 if res.complete else 1
 
 
@@ -117,6 +126,8 @@ def cmd_import_listing(args, s: Settings) -> int:
             allow_overlap=args.allow_overlap,
             reference=True if args.reference else None,
         )
+        if args.offsite:
+            DB.set_offsite(conn, args.name, True)
     return 0 if res.complete else 1
 
 
@@ -274,6 +285,11 @@ def cmd_watch(args, s: Settings) -> int:
     return 1 if any(e.kind == "failed" for e in events) else 0
 
 
+def _role(d) -> str:
+    roles = [n for n, on in (("reference", d["is_reference"]), ("offsite", d["is_offsite"])) if on]
+    return "+".join(roles) or "-"
+
+
 def cmd_drives(args, s: Settings) -> int:
     import datetime
     import time
@@ -284,7 +300,7 @@ def cmd_drives(args, s: Settings) -> int:
             print(f"no drives cataloged yet (database: {s.db})")
             return 0
         print(f"database: {s.db}")
-        fmt = "{:<24} {:<8} {:>10} {:>10}  {:<10} {:<16} {}"
+        fmt = "{:<24} {:<8} {:>10} {:>10}  {:<17} {:<16} {}"
         print(fmt.format("DRIVE", "KIND", "FILES", "SIZE", "ROLE", "CATALOGED", "NOTES"))
         for d in rows:
             listing = DB.is_listing(d)
@@ -312,7 +328,7 @@ def cmd_drives(args, s: Settings) -> int:
                     "listing" if listing else "drive",
                     f"{d['total_files']:,}",
                     fmt_bytes(d["total_bytes"]),
-                    "reference" if d["is_reference"] else "-",
+                    _role(d),
                     when,
                     printable(", ".join(notes)),
                 )
@@ -321,11 +337,19 @@ def cmd_drives(args, s: Settings) -> int:
 
 
 def cmd_mark(args, s: Settings) -> int:
+    ref = True if args.reference else False if args.no_reference else None
+    off = True if args.offsite else False if args.no_offsite else None
+    if ref is None and off is None:
+        ref = True  # plain `mark NAME` has always meant "source of truth"
+    said = []
     with DB.connect(s.db) as conn:
-        DB.set_reference(conn, args.drive, not args.no_reference)
-    print(
-        f"{args.drive}: {'no longer a reference' if args.no_reference else 'now a reference drive'}"
-    )
+        if ref is not None:
+            DB.set_reference(conn, args.drive, ref)
+            said.append("a reference drive" if ref else "not a reference")
+        if off is not None:
+            DB.set_offsite(conn, args.drive, off)
+            said.append("an offsite drive" if off else "not offsite")
+    print(f"{args.drive}: now " + ", ".join(said))
     return 0
 
 
@@ -347,9 +371,7 @@ def cmd_reconcile(args, s: Settings) -> int:
             conn,
             args.drive,
             _refs(conn, s, args.against),
-            min_evidence=Evidence.PROBABLE
-            if args.min_evidence == "probable"
-            else Evidence.VERIFIED,
+            min_evidence=_BARS[args.min_evidence],
             live=args.live,
         )
         if args.list and args.null:
@@ -375,6 +397,35 @@ def cmd_reconcile(args, s: Settings) -> int:
     return 0 if res.fully_covered else 1
 
 
+def cmd_offsite(args, s: Settings) -> int:
+    with DB.connect(s.db) as conn:
+        res = offsite_report(conn, args.source, min_evidence=_BARS[args.min_evidence])
+        if args.list:
+            pairs = offsite_list(res, args.list)
+            multi = len(res.sources) > 1  # then every line is NAME:path
+            if args.null:
+                data = b"".join(
+                    os.fsencode((f"{d}:" if multi else "") + db_to_path(r)) + b"\0"
+                    for d, r in pairs
+                )
+                if args.output:
+                    path = write_private(
+                        args.output, data, force=args.force, protected_roots=_protected(conn)
+                    )
+                    print(f"wrote {path}")
+                else:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                return 0 if res.all_proven else 1
+            text = "\n".join((f"{d}:" if multi else "") + display_path(r) for d, r in pairs)
+        elif args.format == "json":
+            text = offsite_json(res, include_files=args.include_files)
+        else:
+            text = offsite_text(res)
+        _emit(text, args, conn)
+    return 0 if res.all_proven else 1
+
+
 def cmd_plan(args, s: Settings) -> int:
     with DB.connect(s.db) as conn:
         refs = _refs(conn, s, args.against)
@@ -383,9 +434,7 @@ def cmd_plan(args, s: Settings) -> int:
             args.drive,
             refs,
             args.dest,
-            min_evidence=Evidence.PROBABLE
-            if args.min_evidence == "probable"
-            else Evidence.VERIFIED,
+            min_evidence=_BARS[args.min_evidence],
         )
         lists = {}
         if args.export_lists:
@@ -493,6 +542,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("path", help="mount point or folder to catalog")
     c.add_argument("--name", help="catalog name (default: the volume label)")
     c.add_argument("--reference", action="store_true", help="mark this drive as a source of truth")
+    c.add_argument("--offsite", action="store_true", help="give this drive the offsite role")
     c.add_argument("--hash", action="store_true", help="also hash files that could be duplicates")
     c.add_argument(
         "--allow-shrink",
@@ -528,6 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="when the listing was taken (default: the file's modified time)",
     )
     il.add_argument("--reference", action="store_true", help="mark this listing as a reference")
+    il.add_argument("--offsite", action="store_true", help="give this listing the offsite role")
     il.add_argument(
         "--allow-shrink",
         action="store_true",
@@ -585,9 +636,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("drives", help="list cataloged drives").set_defaults(func=cmd_drives)
     sub.add_parser("status", help="alias of drives").set_defaults(func=cmd_drives)
 
-    m = sub.add_parser("mark", help="set or clear a drive's role as source of truth")
+    m = sub.add_parser("mark", help="set or clear a drive's role: source of truth, offsite")
     m.add_argument("drive")
-    m.add_argument("--no-reference", action="store_true")
+    mr = m.add_mutually_exclusive_group()
+    mr.add_argument("--reference", action="store_true", help="source of truth (the default)")
+    mr.add_argument("--no-reference", action="store_true")
+    mo = m.add_mutually_exclusive_group()
+    mo.add_argument("--offsite", action="store_true", help="copies here count as offsite")
+    mo.add_argument("--no-offsite", action="store_true")
     m.set_defaults(func=cmd_mark)
 
     d = sub.add_parser("dedupe", help="report duplicate files across drives")
@@ -608,7 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="reference drive (repeatable; default: all marked)",
     )
-    r.add_argument("--min-evidence", choices=["verified", "probable"], default="verified")
+    r.add_argument("--min-evidence", choices=["verified", "etag", "probable"], default="verified")
     r.add_argument(
         "--live", action="store_true", help="re-stat matched files on mounted reference drives"
     )
@@ -627,13 +683,35 @@ def build_parser() -> argparse.ArgumentParser:
     _output_args(r)
     r.set_defaults(func=cmd_reconcile)
 
+    o = sub.add_parser("offsite", help="what on the source of truth is not yet offsite?")
+    o.add_argument(
+        "--source",
+        action="append",
+        metavar="NAME",
+        help="source drive (repeatable; default: all reference drives)",
+    )
+    o.add_argument(
+        "--min-evidence",
+        choices=["etag", "verified", "probable"],
+        default="etag",
+        help="weakest evidence that counts as proven (default etag: verified or etag)",
+    )
+    o.add_argument("--list", choices=["proven", "unproven", "missing"], help="print file paths")
+    o.add_argument(
+        "-0", "--null", action="store_true", help="with --list: NUL-separated raw paths (xargs -0)"
+    )
+    o.add_argument("--format", choices=["text", "json"], default="text")
+    o.add_argument("--include-files", action="store_true", help="json: include every file")
+    _output_args(o)
+    o.set_defaults(func=cmd_offsite)
+
     pl = sub.add_parser("plan", help="plan the copy that consolidates drives onto a destination")
     pl.add_argument("drive", nargs="+")
     pl.add_argument(
         "--dest", required=True, help="destination folder (layout: DEST/<drive>/<path>)"
     )
     pl.add_argument("--against", action="append", metavar="NAME")
-    pl.add_argument("--min-evidence", choices=["verified", "probable"], default="verified")
+    pl.add_argument("--min-evidence", choices=["verified", "etag", "probable"], default="verified")
     pl.add_argument("--export-lists", metavar="DIR", help="write rsync --files-from lists here")
     _output_args(pl)
     pl.set_defaults(func=cmd_plan)

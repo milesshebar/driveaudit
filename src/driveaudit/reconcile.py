@@ -38,6 +38,7 @@ class ReconcileResult:
     warnings: list[str] = field(default_factory=list)
     live_checked: bool = False
     live_unchecked: int = 0
+    etag_unused: int = 0  # valid etag proofs not counted because the bar is not "etag"
 
     def covered(self, item: Item) -> bool:
         return item.evidence >= self.min_evidence
@@ -65,11 +66,26 @@ class ReconcileResult:
         return [w for w in self.warnings if w.startswith("BLOCKER")]
 
 
-def _age(ts: float | None) -> str:
+def age(ts: float | None) -> str:
     if not ts:
         return "never"
     days = (time.time() - ts) / 86400
     return f"{days:.1f} days ago" if days >= 1 else f"{days * 24:.1f} hours ago"
+
+
+def skipped_warning(d: sqlite3.Row) -> str | None:
+    """One line naming what a drive's walk skipped (so it is outside the catalog), or None."""
+    skipped = (
+        ("symlinks", d["skipped_symlinks"]),
+        ("special files", d["skipped_special"]),
+        ("other-volume folders", d["skipped_mounts"]),
+        ("folders matched by skip rules (e.g. .Trashes, Time Machine)", d["skipped_dirs"]),
+        ("files matched by skip rules (e.g. .DS_Store, *.tmp)", d["skipped_files"]),
+    )
+    parts = [f"{n:,} {label}" for label, n in skipped if n]
+    if not parts:
+        return None
+    return f"'{d['drive_name']}': not cataloged, so not covered: " + "; ".join(parts)
 
 
 def reconcile(
@@ -88,8 +104,8 @@ def reconcile(
         )
     if drive in references:
         raise DB.CatalogError(f"'{drive}' is itself a reference drive; pick a different drive")
-    if min_evidence not in (Evidence.VERIFIED, Evidence.PROBABLE):
-        raise DB.CatalogError("min evidence must be 'verified' or 'probable'")
+    if min_evidence not in (Evidence.VERIFIED, Evidence.ETAG, Evidence.PROBABLE):
+        raise DB.CatalogError("min evidence must be 'verified', 'etag' or 'probable'")
     ref_rows = [DB.require_drive(conn, r) for r in references]
 
     warnings: list[str] = []
@@ -98,6 +114,7 @@ def reconcile(
             f"BLOCKER: the catalog of '{drive}' is incomplete (interrupted, unreadable "
             "folders or a truncated listing); files not in the catalog are not accounted for"
         )
+    listings = {r["drive_name"] for r in ref_rows if DB.is_listing(r)}
     for a, b in DB.overlapping_drives(conn):
         other = b if a == drive else a if b == drive else None
         if other in references:
@@ -105,24 +122,17 @@ def reconcile(
                 f"BLOCKER: '{drive}' and reference '{other}' are the same or nested mount "
                 "points; the same files would be counted as their own backup"
             )
-    skipped = (
-        ("symlinks", d["skipped_symlinks"]),
-        ("special files", d["skipped_special"]),
-        ("other-volume folders", d["skipped_mounts"]),
-        ("folders matched by skip rules (e.g. .Trashes, Time Machine)", d["skipped_dirs"]),
-        ("files matched by skip rules (e.g. .DS_Store, *.tmp)", d["skipped_files"]),
-    )
-    parts = [f"{n:,} {label}" for label, n in skipped if n]
-    if parts:
-        warnings.append(f"'{drive}': not cataloged, so not covered: " + "; ".join(parts))
+    skipped = skipped_warning(d)
+    if skipped:
+        warnings.append(skipped)
     if DB.is_listing(d):
         warnings.append(
-            f"'{drive}' is a bucket listing taken {_age(d['listing_time'])}; objects added or "
+            f"'{drive}' is a bucket listing taken {age(d['listing_time'])}; objects added or "
             "removed since then are not in it. Import a newer listing to refresh"
         )
     else:
         warnings.append(
-            f"'{drive}' was last cataloged {_age(d['catalog_end'])}; run `driveaudit verify`"
+            f"'{drive}' was last cataloged {age(d['catalog_end'])}; run `driveaudit verify`"
         )
     for r in ref_rows:
         if DB.is_listing(r):
@@ -133,7 +143,7 @@ def reconcile(
                     "Import a complete listing"
                 )
             warnings.append(
-                f"reference '{r['drive_name']}' is a bucket listing taken {_age(r['listing_time'])}; "
+                f"reference '{r['drive_name']}' is a bucket listing taken {age(r['listing_time'])}; "
                 "its matches are name+size only (no content hashes)"
             )
             continue
@@ -142,19 +152,33 @@ def reconcile(
                 f"BLOCKER: reference '{r['drive_name']}' catalog is incomplete; it may still list "
                 "files that are gone, so its copies cannot be relied on. Re-catalog it"
             )
-        warnings.append(
-            f"reference '{r['drive_name']}' was last cataloged {_age(r['catalog_end'])}"
-        )
+        warnings.append(f"reference '{r['drive_name']}' was last cataloged {age(r['catalog_end'])}")
 
     ref_files: list[FileRec] = []
     for name in references:
         ref_files.extend(load_files(conn, name))
     index = ReferenceIndex(ref_files)
+    listing_refs = sorted(listings)
+    proofs = DB.etag_proofs(conn, listing_refs) if listing_refs else {}
+    by_key = {(f.drive, f.rel): f for f in ref_files} if proofs else {}
     items = []
+    etag_unused = 0
     for f in load_files(conn, drive):
         ev, match = index.best(f)
+        proof = proofs.get((f.drive, f.rel))
+        if proof and ev < Evidence.ETAG:
+            if min_evidence == Evidence.ETAG:  # only at this bar does an etag proof count
+                ev, match = Evidence.ETAG, by_key.get(proof)
+            else:
+                etag_unused += 1
         items.append(Item(f, ev, match))
+    if etag_unused:
+        warnings.append(
+            f"{etag_unused:,} files have a valid etag proof against a reference listing that is "
+            "not counted at this evidence bar; pass --min-evidence etag to count them"
+        )
     res = ReconcileResult(drive, sorted(references), min_evidence, items, warnings)
+    res.etag_unused = etag_unused
     if live:
         _live_check(
             res,
@@ -198,7 +222,7 @@ def _live_check(
             item.note = f"reference copy missing or changed: {m.drive}:{display_path(m.rel)}"
     for name, n in sorted(stale_listing.items()):
         res.warnings.append(
-            f"{n:,} matches against the bucket listing '{name}' (taken {_age(listings[name])}) "
+            f"{n:,} matches against the bucket listing '{name}' (taken {age(listings[name])}) "
             "cannot be checked live; that needs a newer listing (re-run the listing command and "
             "`driveaudit import-listing` again)"
         )
@@ -221,11 +245,14 @@ def render_text(res: ReconcileResult, *, top: int = 15) -> str:
     w("")
     for ev, desc in (
         (Evidence.VERIFIED, "copy on reference, full SHA-256 identical"),
+        (Evidence.ETAG, "listed S3 ETag equals this file's recomputed ETag (not SHA-256)"),
         (Evidence.PROBABLE, "copy on reference, head+tail hash identical (middle unchecked)"),
         (Evidence.NAME_SIZE, "same name and size on reference, no hash to confirm"),
         (Evidence.NONE, "ONLY HERE - no match on any reference"),
     ):
         lst = res.level(ev)
+        if ev == Evidence.ETAG and not lst and res.min_evidence != Evidence.ETAG:
+            continue
         w(
             f"  {ev.label:<10} {len(lst):>9,} files {fmt_bytes(sum(i.rec.size for i in lst)):>10}   {desc}"
         )
@@ -286,7 +313,13 @@ def render_json(res: ReconcileResult, *, include_files: bool = False) -> str:
         "fully_covered": res.fully_covered,
         "counts": {
             ev.label: {"files": len(res.level(ev)), "bytes": sum(i.rec.size for i in res.level(ev))}
-            for ev in (Evidence.VERIFIED, Evidence.PROBABLE, Evidence.NAME_SIZE, Evidence.NONE)
+            for ev in (
+                Evidence.VERIFIED,
+                Evidence.ETAG,
+                Evidence.PROBABLE,
+                Evidence.NAME_SIZE,
+                Evidence.NONE,
+            )
         },
         "warnings": res.warnings,
     }

@@ -194,6 +194,19 @@ def set_reference(conn: sqlite3.Connection, name: str, value: bool) -> None:
     conn.commit()
 
 
+def set_offsite(conn: sqlite3.Connection, name: str, value: bool) -> None:
+    require_drive(conn, name)
+    conn.execute("UPDATE drives SET is_offsite = ? WHERE drive_name = ?", (int(value), name))
+    conn.commit()
+
+
+def offsite_names(conn: sqlite3.Connection) -> list[str]:
+    return [
+        r["drive_name"]
+        for r in conn.execute("SELECT drive_name FROM drives WHERE is_offsite = 1 ORDER BY 1")
+    ]
+
+
 def reference_names(conn: sqlite3.Connection, extra: Iterable[str] = ()) -> list[str]:
     names = [
         r["drive_name"]

@@ -24,6 +24,7 @@ A small, dependency-free pipeline over one SQLite file.
 | `volumes.py` | Find mount points under roots; best-effort volume UUID via `diskutil`/`findmnt` (argument lists, timeouts, no shell). |
 | `watch.py` | Polling loop; baseline/settle/replug logic. All system access is injected, so tests need no mounts. |
 | `matching.py` | The one definition of "same file": `Evidence` levels, `compare()`, and `ReferenceIndex` (an O(1) lookup that is tested to agree with `compare()` exhaustively). |
+| `offsite.py` | The "what still needs offsite" report: source files vs the targets carrying the offsite role (drives and bucket listings), three answers, storage-class and blocker/warning handling. Reuses `ReferenceIndex` and `reconcile`'s warning helpers. |
 | `dedupe.py` / `reconcile.py` / `plan.py` / `verify.py` | The reports. They only read the catalog (and, for `--live`, `verify`, `verify-copy`, stat/read the drives). |
 | `cli.py` | argparse front end, output-path guards, exit codes. |
 | `config.py` / `util.py` | Settings resolution; path codec, NFC names, safe-path helpers. |
@@ -109,6 +110,17 @@ Across several drives the partial stage must finish on every drive before any fu
 (stored in `etag_proofs`, read through `db.etag_proofs`); `compare()` and `ReferenceIndex` never produce it,
 so a listing match is `NAME_SIZE` at most. Nothing persists the numeric values; output uses the label. `reconcile` takes the best evidence of any
 reference file for each file on the drive and compares it with `--min-evidence` (default `verified`).
+`ETAG` is never produced by `ReferenceIndex`: it enters only from `db.etag_proofs` (valid `match` rows
+against a listing, still tied to the local file's size/mtime and the listed ETag), and only where a
+report opts in: always in `offsite`, and in `reconcile`/`plan` only at `--min-evidence etag`.
+
+`offsite` data flow: sources (reference drives or `--source`) and targets (`drives.is_offsite = 1`) are
+loaded; for each source a `ReferenceIndex` over every target except the source itself (a drive never
+covers itself) gives the best hash or name+size evidence; a second index without `GLACIER`/`DEEP_ARCHIVE`
+objects prefers a readable copy at the same level; etag proofs lift anything below `etag`. Then
+`answer = proven (>= bar) | unproven (> none) | missing`. Listing rows carry no hashes, so a listing
+yields `name_size` at best until an etag proof exists. Incomplete listings and catalogs are blockers.
+
 `plan` copies everything below that bar, once per distinct (size, full hash) within a plan.
 
 ## ETag proofs
