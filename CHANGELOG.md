@@ -61,11 +61,14 @@
   `--dest-listing` picks the listing; without one, conflicts are reported as unknown. An incomplete
   destination listing is a blocker.
 - `verify-upload PLAN --against LISTING`: per planned file `etag`, `size_only`, `missing`,
-  `size_mismatch`, `etag_different` or `not_uploaded`, plus wrong storage class. Size-only results are
+  `size_mismatch`, `pre_existing` (same size but already there before the plan, and not ETag-proven),
+  `etag_different` or `not_uploaded`, plus wrong storage class. Size-only results are
   labeled as such; `--require-etag` fails on them; `--prove` reads the sources and stores ETag proofs for
   exactly the planned keys. A listing older than the plan, or incomplete, is a blocker.
 - Bucket plans are plan file version 2 (`dest_kind: "bucket"`); folder plans stay version 1.
   `verify-copy` refuses a bucket plan and `verify-upload` a folder plan.
+- `prove`: a name-only pairing (`unknown`) no longer overwrites a stored same-key `different` for the
+  same file version and listed ETag.
 - Docs: an ETag match proves the transfer, not that the source file was good.
 
 ## 1.0.0

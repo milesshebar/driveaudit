@@ -454,19 +454,22 @@ small objects can cost more than their bytes suggest.
 - its key is taken: the destination listing has an object at that key with a **different size** (a
   conflict: never overwritten), or another file in the plan maps to the same key.
 
-An object at the key with the **same size** is not uploaded again; `verify-upload` still checks it. Keys
-already in the bucket are known only from an imported listing that covers the destination
-(`--dest-listing NAME`, or the one listing that covers it). Without one the plan says that conflicts are
-unknown; `--ignore-existing` still keeps rclone from overwriting, and `verify-upload` reports any key that
-was taken by something else. An incomplete destination listing is a blocker.
+An object at the key with the **same size** is not uploaded again, and `verify-upload` passes it only with
+an ETag proof. Keys already in the bucket are known only from an imported listing that covers the
+destination (`--dest-listing NAME`, or the one listing that covers it); the plan prints when that listing
+was taken and warns when it is more than a day old. Without one the plan says that conflicts are unknown;
+`--ignore-existing` still keeps rclone from overwriting, so an object that was already at a key is skipped,
+and `verify-upload` fails it (see `pre_existing`) unless its ETag is proven. An incomplete destination
+listing is a blocker.
 
 **`verify-upload`** needs a listing taken after the plan was made (an older one, or an incomplete one, is a
 blocker) whose location covers the destination. For each planned file it reports one of:
 
 | result | meaning |
 |---|---|
-| `etag` | the object is at its planned key with the planned size, and a valid etag proof says the source file's recomputed S3 ETag equals the listed one |
+| `etag` | the object is at its planned key with the planned size, and a valid etag proof says the source file's recomputed S3 ETag equals the listed one (for an rclone listing: the MD5 rclone reported, labeled as such) |
 | `size_only` | the object is there with the planned size; nothing confirms the content (labeled "size only" in the result) |
+| `pre_existing` | the object has the planned size but was there before the plan (the plan found it, or its last-modified time in an `aws s3api` listing is earlier than the plan), and no ETag proof shows it is this file: this upload did not write it |
 | `missing` | no object at the planned key |
 | `size_mismatch` | an object of another size is at the key |
 | `etag_different` | a plain-MD5 ETag at the key differs from the source file's MD5 (a bad upload, a changed source, or SSE-KMS/SSE-C) |
@@ -482,8 +485,13 @@ stores the proofs, so a later run without `--prove` still sees them. A proof cou
 file has the size and mtime it was planned with and the listed object is unchanged. Without `--prove`,
 proofs already made with `prove` against this listing count.
 
+An rclone listing shows each file's modification time, not its upload time, so with one a size-only object
+that was already there cannot be told apart from an upload; `verify-upload` warns, and `--prove` or an
+`aws s3api` listing settles it. A later `prove` run that pairs the same file and object by name only never
+replaces a same-key `different` with `unknown`.
+
 Exit code `0` when every planned file is there with the right size and class and nothing is missing,
-mismatched, different or left out; the result then says `PASS (size only for N files)` when some are not
+mismatched, pre-existing, different or left out; the result then says `PASS (size only for N files)` when some are not
 ETag-proven. `--require-etag` makes size-only files fail too. Otherwise `1`.
 
 **What an ETag match proves.** It proves the transfer: the object holds the bytes the source file had when

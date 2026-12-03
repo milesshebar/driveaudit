@@ -139,7 +139,12 @@ bucket plan is version 2 with `dest_kind: "bucket"` and the extra op fields, so 
 `verify_upload` looks every planned key up in the fresh listing and classifies it (missing, size mismatch,
 then etag / etag_different / size_only from `db.valid_etag_proofs`, which returns every still-valid proof
 row whatever its result; `db.etag_proofs` is its `match` subset). A proof counts only for that file at
-that key and only if its local size and mtime equal the planned ones. `--prove` builds explicit
+that key and only if its local size and mtime equal the planned ones. A same-size object that is not
+proven is `pre_existing` (failing) instead of `size_only` when the plan marked it `present`, or when the
+listing is `s3api` (whose `LastModified` is the upload time) and it was modified before the plan's
+creation second; rclone listings report file mtimes, so they only get a warning. `prove_drive`'s upsert
+keeps a stored `different` when a later name-only pairing of the same file version and ETag says
+`unknown`. `--prove` builds explicit
 (local row, [(object row, same key)]) pairs for present, same-size objects and hands them to
 `etag.prove_drive(pairs=...)`, so the read, the guards and the stored proofs are exactly `prove`'s.
 

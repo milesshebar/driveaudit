@@ -128,11 +128,18 @@ def build_bucket_plan(
         plan.warnings.append(
             f"no imported listing covers {location}, so objects already there were not checked "
             "and conflicts (same key, different size) are unknown. The rclone command never "
-            "overwrites (--ignore-existing); verify-upload reports any key that was taken"
+            "overwrites (--ignore-existing); verify-upload fails an object that was already "
+            "there unless its ETag is proven"
         )
     else:
         plan.dest_listing = lst["drive_name"]
         plan.dest_listing_time = lst["listing_time"]
+        age_days = (time.time() - (lst["listing_time"] or 0)) / 86400
+        if age_days > 1:
+            plan.warnings.append(
+                f"the destination listing '{lst['drive_name']}' is {age_days:,.0f} days old: "
+                "objects added since are not known. Re-import a fresh listing before uploading"
+            )
         if not lst["walk_complete"]:
             plan.warnings.append(
                 f"BLOCKER: the destination listing '{lst['drive_name']}' is incomplete or "
@@ -164,7 +171,10 @@ def build_bucket_plan(
             op.upload = UPLOAD
         elif size == op.size:
             op.upload = PRESENT
-            op.note = "an object with this key and size is already there: not uploaded again"
+            op.note = (
+                "an object with this key and size is already there: not uploaded again "
+                "(verify-upload passes it only with an ETag proof)"
+            )
         else:
             op.upload = CONFLICT
             op.note = f"an object of {size:,} bytes already has this key: never overwritten"
@@ -284,7 +294,12 @@ def render_plan_text(plan: Plan, lists: UploadLists | None = None, remote: str =
     if plan.covered_by_plan:
         w(f"identical to a file already in this plan: {plan.covered_by_plan:,} files (skipped)")
     if plan.dest_listing:
-        w(f"existing objects checked against listing '{printable(plan.dest_listing)}'")
+        taken = ""
+        if plan.dest_listing_time:
+            taken = time.strftime(
+                " (taken %Y-%m-%d %H:%M UTC)", time.gmtime(plan.dest_listing_time)
+            )
+        w(f"existing objects checked against listing '{printable(plan.dest_listing)}'{taken}")
     for warn in plan.warnings:
         w(f"! {printable(warn)}")
     for drive in plan.sources:
@@ -327,10 +342,11 @@ RESULTS = (
     "size_only",  # present, same size, nothing confirms the content
     "missing",
     "size_mismatch",
+    "pre_existing",  # same size, but the object was there before the plan, and nothing proven
     "etag_different",  # plain-MD5 ETag at this key differs from the file's MD5
     "not_uploaded",  # left out of the lists by the plan (conflict, unsupported name)
 )
-FAILING = ("missing", "size_mismatch", "etag_different", "not_uploaded")
+FAILING = ("missing", "size_mismatch", "pre_existing", "etag_different", "not_uploaded")
 
 
 @dataclass
@@ -462,6 +478,9 @@ def verify_upload(
         r["rel_path"]: r
         for r in conn.execute("SELECT * FROM files WHERE drive_name = ?", (listing,))
     }
+    # aws s3api lists the upload time; rclone lists the file's modification time instead
+    upload_times = row["listing_format"] == "s3api"
+    plan_second_ns = int(plan.created) * 1_000_000_000
     if prove:
         _prove(conn, plan, listing, location, objects, res, mounts or {}, part_size, log)
     proofs = {
@@ -491,17 +510,36 @@ def verify_upload(
                 proof = None  # a proof of a different version of the source file
             if proof is not None and proof["result"] == "match":
                 item.result = "etag"
+                if not obj["etag"]:
+                    item.note = "MD5 reported by rclone (an rclone listing carries no S3 ETag)"
             elif proof is not None and proof["result"] == "different":
                 item.result = "etag_different"
             else:
                 item.result = "size_only"
                 if proof is not None:
                     item.note = "ETag could not be decided (part layout or a non-MD5 ETag)"
+                before = None
+                if op.upload == PRESENT:
+                    before = "it was already there when the plan was made"
+                elif upload_times and obj["mtime_ns"] < plan_second_ns:
+                    before = "its last-modified time is before the plan was made"
+                if before:
+                    item.result = "pre_existing"
+                    item.note = (
+                        f"{before}, so this upload did not write it; only an ETag proof "
+                        "(--prove) shows it holds this file"
+                    )
         if expected:
             if item.storage_class is None:
                 res.class_unlisted += 1
             elif item.storage_class.upper() != expected:
                 item.wrong_class = True
+    if not upload_times and res.count("size_only"):
+        res.warnings.append(
+            "an rclone listing shows file modification times, not upload times, so a size-only "
+            "object that was already at its key before the plan cannot be told apart from an "
+            "upload: prove them (--prove) or check with an aws s3api listing"
+        )
     if res.class_unlisted:
         res.warnings.append(
             f"{res.class_unlisted:,} objects have no storage class in the listing; "
@@ -511,10 +549,14 @@ def verify_upload(
 
 
 _LABELS = {
-    "etag": ("ETAG PROVEN", "S3 ETag recomputed from the source file equals the listed one"),
+    "etag": ("ETAG PROVEN", "ETag recomputed from the source file equals the listed one"),
     "size_only": ("SIZE ONLY", "present with the planned size; nothing confirms the content"),
     "missing": ("MISSING", "no object at the planned key"),
     "size_mismatch": ("SIZE MISMATCH", "an object is there with another size"),
+    "pre_existing": (
+        "PRE-EXISTING",
+        "same size, but the object predates the plan and its content is not proven",
+    ),
     "etag_different": (
         "ETAG DIFFERENT",
         "plain-MD5 ETag differs from the file's MD5 (bad upload, or SSE-KMS/SSE-C)",

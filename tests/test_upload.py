@@ -35,19 +35,25 @@ from .conftest import blob, make_tree
 DEST = "s3://example-bucket/rescued"
 
 
-def add_listing(conn, name, location, objects, *, complete=True, taken=None):
-    """objects: key relative to ``location`` -> (size, storage_class, etag)."""
+def add_listing(
+    conn, name, location, objects, *, complete=True, taken=None, uploaded=None, fmt="s3api"
+):
+    """objects: key relative to ``location`` -> (size, storage_class, etag). Objects are last
+    modified at ``uploaded`` (default: when the listing was taken, after the plan). For
+    ``fmt="rclone"`` the third value is the MD5 rclone reported and there is no ETag."""
     t = time.time() + 60 if taken is None else taken
+    mtime_ns = int((t if uploaded is None else uploaded) * 1e9)
     conn.execute(
         "INSERT INTO drives (drive_name, mount_path, kind, listing_time, listing_format,"
-        " walk_complete, catalog_end, notes) VALUES (?, ?, 'listing', ?, 's3api', ?, ?, ?)",
-        (name, location, t, int(complete), t, None if complete else "leftover NextToken"),
+        " walk_complete, catalog_end, notes) VALUES (?, ?, 'listing', ?, ?, ?, ?, ?)",
+        (name, location, t, fmt, int(complete), t, None if complete else "leftover NextToken"),
     )
     for key, (size, sc, etag) in objects.items():
+        etag, md5_ = (None, etag) if fmt == "rclone" else (etag, None)
         conn.execute(
-            "INSERT INTO files (drive_name, rel_path, file_size, mtime_ns, etag, storage_class)"
-            " VALUES (?, ?, ?, 1, ?, ?)",
-            (name, key, size, etag, sc),
+            "INSERT INTO files (drive_name, rel_path, file_size, mtime_ns, etag, md5,"
+            " storage_class) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (name, key, size, mtime_ns, etag, md5_, sc),
         )
     DB.refresh_totals(conn, name, commit=False)
     conn.commit()
@@ -380,6 +386,106 @@ def test_prove_with_unmounted_source_warns_and_stays_size_only(conn, usb, upload
     )
     assert {i.path: i for i in res.items}["dir/b.mov"].result == "size_only"
     assert any("not proven" in w for w in res.warnings)
+
+
+def test_an_object_older_than_the_plan_fails_unless_its_etag_is_proven(conn, usb, uploaded):
+    # no destination listing at plan time; old objects of the same size already sat at the keys,
+    # so rclone --ignore-existing skipped them: a size match proves nothing here
+    add_listing(
+        conn,
+        "fresh",
+        "s3://example-bucket",
+        {
+            "rescued/usb/dir/b.mov": (200_000, "STANDARD", md5(blob("b", 200_000))),
+            "rescued/usb/c.mov": (150_000, "STANDARD", "0123abcd" * 4 + "-3"),
+            "rescued/usb/small.txt": (4, "STANDARD", md5(b"tiny")),
+        },
+        uploaded=uploaded.created - 3600,
+    )
+    res = verify_upload(conn, uploaded, "fresh")
+    assert {i.result for i in res.items} == {"pre_existing"} and not res.passed()
+    assert "only an ETag proof" in render_verify_text(res)
+    res = verify_upload(conn, uploaded, "fresh", prove=True, log=lambda *_: None)
+    by = {i.path: i.result for i in res.items}
+    assert by == {"dir/b.mov": "etag", "small.txt": "etag", "c.mov": "pre_existing"}
+    assert not res.passed()
+
+
+def test_present_at_plan_time_needs_an_etag_proof(conn, usb):
+    add_listing(
+        conn, "dest", "s3://example-bucket", {"rescued/usb/c.mov": (150_000, "STANDARD", "e")}
+    )
+    plan = build_bucket_plan(conn, ["usb"], ["nas"], DEST)
+    assert ops_by_rel(plan)["c.mov"].upload == PRESENT
+    add_listing(
+        conn,
+        "fresh",
+        "s3://example-bucket",
+        {
+            "rescued/usb/c.mov": (150_000, "STANDARD", md5(blob("c", 150_000))),
+            "rescued/usb/dir/b.mov": (200_000, "STANDARD", "x" * 32),
+            "rescued/usb/small.txt": (4, "STANDARD", "y" * 32),
+        },
+    )
+    by = {i.path: i.result for i in verify_upload(conn, plan, "fresh").items}
+    assert by["c.mov"] == "pre_existing" and by["small.txt"] == "size_only"
+    res = verify_upload(conn, plan, "fresh", prove=True, log=lambda *_: None)
+    assert {i.path: i for i in res.items}["c.mov"].result == "etag"
+
+
+def test_a_later_name_only_prove_never_erases_a_different(conn, usb, uploaded):
+    from driveaudit.etag import prove_drive
+
+    add_listing(
+        conn,
+        "fresh",
+        "s3://example-bucket",
+        {
+            "rescued/usb/dir/b.mov": (200_000, "STANDARD", md5(blob("b", 200_000))),
+            "rescued/usb/c.mov": (150_000, "STANDARD", md5(b"something else")),
+            "rescued/usb/small.txt": (4, "STANDARD", md5(b"tiny")),
+        },
+    )
+    res = verify_upload(conn, uploaded, "fresh", prove=True, log=lambda *_: None)
+    assert {i.path: i for i in res.items}["c.mov"].result == "etag_different"
+    pr = prove_drive(conn, "usb", str(usb), "fresh", log=lambda *_: None)  # pairs by name only
+    assert pr.counts["unknown"] == 1
+    again = verify_upload(conn, uploaded, "fresh")
+    assert {i.path: i for i in again.items}["c.mov"].result == "etag_different"
+    assert not again.passed()
+
+
+def test_rclone_listing_md5_match_is_labeled_and_size_only_is_warned(conn, usb, uploaded):
+    add_listing(
+        conn,
+        "fresh",
+        "s3://example-bucket",
+        {
+            "rescued/usb/dir/b.mov": (200_000, "STANDARD", md5(blob("b", 200_000))),
+            "rescued/usb/c.mov": (150_000, "STANDARD", ""),
+            "rescued/usb/small.txt": (4, "STANDARD", ""),
+        },
+        uploaded=uploaded.created - 3600,  # rclone lists file mtimes: never read as upload times
+        fmt="rclone",
+    )
+    res = verify_upload(conn, uploaded, "fresh", prove=True, log=lambda *_: None)
+    by = {i.path: i for i in res.items}
+    assert by["dir/b.mov"].result == "etag" and "MD5 reported by rclone" in by["dir/b.mov"].note
+    assert by["c.mov"].result == "size_only"
+    assert any("rclone listing shows file modification times" in w for w in res.warnings)
+
+
+def test_old_destination_listing_is_warned(conn, usb):
+    add_listing(
+        conn,
+        "dest",
+        "s3://example-bucket",
+        {"x": (1, "STANDARD", "e")},
+        taken=time.time() - 10 * 86400,
+    )
+    plan = build_bucket_plan(conn, ["usb"], ["nas"], DEST)
+    assert any("10 days old" in w for w in plan.warnings)
+    assert "(taken 20" in render_plan_text(plan)
 
 
 def run(capsys, *argv):

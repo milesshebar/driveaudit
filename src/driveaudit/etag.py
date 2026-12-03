@@ -385,7 +385,13 @@ def prove_drive(
                 "ON CONFLICT(local_drive, local_rel, listing_drive, listing_rel) DO UPDATE SET "
                 "local_size = excluded.local_size, local_mtime_ns = excluded.local_mtime_ns, "
                 "etag = excluded.etag, result = excluded.result, part_size = excluded.part_size, "
-                "checked_at = excluded.checked_at",
+                "checked_at = excluded.checked_at "
+                # A name-only pairing (unknown) never erases a same-key 'different' about the same
+                # file version and the same listed ETag: the stronger finding stands.
+                "WHERE NOT (etag_proofs.result = 'different' AND excluded.result = 'unknown' "
+                "AND etag_proofs.local_size = excluded.local_size "
+                "AND etag_proofs.local_mtime_ns = excluded.local_mtime_ns "
+                "AND lower(etag_proofs.etag) = lower(excluded.etag))",
                 (
                     local,
                     f["rel_path"],
