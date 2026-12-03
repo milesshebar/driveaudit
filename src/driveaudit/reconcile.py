@@ -115,10 +115,28 @@ def reconcile(
     parts = [f"{n:,} {label}" for label, n in skipped if n]
     if parts:
         warnings.append(f"'{drive}': not cataloged, so not covered: " + "; ".join(parts))
-    warnings.append(
-        f"'{drive}' was last cataloged {_age(d['catalog_end'])}; run `driveaudit verify`"
-    )
+    if DB.is_listing(d):
+        warnings.append(
+            f"'{drive}' is a bucket listing taken {_age(d['listing_time'])}; objects added or "
+            "removed since then are not in it. Import a newer listing to refresh"
+        )
+    else:
+        warnings.append(
+            f"'{drive}' was last cataloged {_age(d['catalog_end'])}; run `driveaudit verify`"
+        )
     for r in ref_rows:
+        if DB.is_listing(r):
+            if not r["walk_complete"]:
+                warnings.append(
+                    f"BLOCKER: reference '{r['drive_name']}' is a bucket listing that failed or is "
+                    "incomplete; it is not the whole bucket, so a missing match proves nothing. "
+                    "Import a complete listing"
+                )
+            warnings.append(
+                f"reference '{r['drive_name']}' is a bucket listing taken {_age(r['listing_time'])}; "
+                "its matches are name+size only (no content hashes)"
+            )
+            continue
         if not r["walk_complete"]:
             warnings.append(
                 f"BLOCKER: reference '{r['drive_name']}' catalog is incomplete; it may still list "
@@ -143,15 +161,27 @@ def reconcile(
             {
                 r["drive_name"]: Root(r["mount_path"], r["root_ino"], not r["cross_devices"])
                 for r in ref_rows
+                if not DB.is_listing(r)
             },
+            {r["drive_name"]: r["listing_time"] for r in ref_rows if DB.is_listing(r)},
         )
     return res
 
 
-def _live_check(res: ReconcileResult, mounts: dict[str, Root]) -> None:
-    """Re-stat each matched reference file. Demote matches whose reference copy is gone/changed."""
+def _live_check(
+    res: ReconcileResult, mounts: dict[str, Root], listings: dict[str, float | None]
+) -> None:
+    """Re-stat each matched reference file. Demote matches whose reference copy is gone/changed.
+
+    A bucket listing cannot be stat'ed: matches against one are left as they are and reported as
+    needing a newer listing.
+    """
     res.live_checked = True
+    stale_listing: dict[str, int] = {}
     for item in res.items:
+        if item.match is not None and item.match.drive in listings:
+            stale_listing[item.match.drive] = stale_listing.get(item.match.drive, 0) + 1
+            continue
         if item.evidence < Evidence.PROBABLE or item.match is None:
             continue
         m = item.match
@@ -166,6 +196,12 @@ def _live_check(res: ReconcileResult, mounts: dict[str, Root]) -> None:
         if st is None or st.st_size != m.size or st.st_mtime_ns != m.mtime_ns:
             item.evidence = Evidence.NONE
             item.note = f"reference copy missing or changed: {m.drive}:{display_path(m.rel)}"
+    for name, n in sorted(stale_listing.items()):
+        res.warnings.append(
+            f"{n:,} matches against the bucket listing '{name}' (taken {_age(listings[name])}) "
+            "cannot be checked live; that needs a newer listing (re-run the listing command and "
+            "`driveaudit import-listing` again)"
+        )
     if res.live_unchecked:
         res.warnings.append(
             f"BLOCKER: {res.live_unchecked} reference matches could not be checked live "

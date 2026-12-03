@@ -261,24 +261,53 @@ def refresh_totals(conn: sqlite3.Connection, name: str, *, commit: bool = True) 
         conn.commit()
 
 
+def split_location(location: str) -> tuple[str, str]:
+    """('bucket', 'prefix') of a listing location ``s3://bucket[/prefix]`` (prefix without
+    surrounding slashes, '' for the whole bucket)."""
+    rest = location.removeprefix("s3://")
+    bucket, _, prefix = rest.partition("/")
+    return bucket, prefix.strip("/")
+
+
+def locations_overlap(a: str, b: str) -> bool:
+    """Do two listing locations cover the same objects: same bucket and equal or nested prefixes?
+    Compared as strings, never as filesystem paths."""
+    (ba, pa), (bb, pb) = split_location(a), split_location(b)
+    if ba != bb:
+        return False
+    return not pa or not pb or pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
 def overlapping_drives(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     """Pairs of cataloged drives whose mount points are the same place or nested in one another,
-    or that carry the same volume UUID.
+    or that carry the same volume UUID. Listings are compared with each other by bucket and
+    prefix, and never with a local drive.
 
     Such pairs describe the same physical files twice, so one would falsely "cover" the other.
     """
     rows = [
-        (r["drive_name"], os.path.realpath(r["mount_path"]), r["volume_uuid"])
+        (
+            r["drive_name"],
+            r["mount_path"] if is_listing(r) else os.path.realpath(r["mount_path"]),
+            r["volume_uuid"],
+            is_listing(r),
+        )
         for r in get_drives(conn)
     ]
     out = []
-    for i, (a, pa, ua) in enumerate(rows):
-        for b, pb, ub in rows[i + 1 :]:
-            if (
-                (ua and ua == ub)  # one physical volume registered twice under different paths
-                or pa == pb
-                or pa.startswith(pb.rstrip("/") + "/")
-                or pb.startswith(pa.rstrip("/") + "/")
-            ):
+    for i, (a, pa, ua, la) in enumerate(rows):
+        for b, pb, ub, lb in rows[i + 1 :]:
+            if la != lb:
+                continue
+            if la:
+                nested = locations_overlap(pa, pb)
+            else:
+                nested = (
+                    (ua and ua == ub)  # one physical volume registered twice under different paths
+                    or pa == pb
+                    or pa.startswith(pb.rstrip("/") + "/")
+                    or pb.startswith(pa.rstrip("/") + "/")
+                )
+            if nested:
                 out.append((a, b))
     return out

@@ -8,6 +8,7 @@ A small, dependency-free pipeline over one SQLite file.
         └──► hasher ──────────────┘                                      ▼
                                                            verify (catalog vs disk), verify-copy
  volumes ──► watch (poll + identify + catalog)
+ listing file (aws / rclone JSON) ──► listing (parse, guards, one transaction) ──► catalog (kind='listing')
 ```
 
 ## Modules (`src/driveaudit/`)
@@ -18,6 +19,7 @@ A small, dependency-free pipeline over one SQLite file.
 | `hasher.py` | Partial (head+tail 8 KiB) and full SHA-256 via `pread` on an `O_NOFOLLOW` fd; refuses a file whose size/mtime differ from what was cataloged (`FileChanged`). |
 | `db.py` | Schema (`drives`, `files`, `walk_errors`), `user_version` check, small shared queries. |
 | `catalog.py` | Orchestrates a walk into the DB (generation sweep, truncation guard, name resolution) and the staged hashing. |
+| `listing.py` | Imports a user-made bucket listing: whole-file `json` parse of `aws s3api` and `rclone lsjson` output, completeness guards, one write transaction, bucket-and-prefix identity. Reads the file, never touches a bucket. |
 | `volumes.py` | Find mount points under roots; best-effort volume UUID via `diskutil`/`findmnt` (argument lists, timeouts, no shell). |
 | `watch.py` | Polling loop; baseline/settle/replug logic. All system access is injected, so tests need no mounts. |
 | `matching.py` | The one definition of "same file": `Evidence` levels, `compare()`, and `ReferenceIndex` (an O(1) lookup that is tested to agree with `compare()` exhaustively). |
@@ -25,10 +27,27 @@ A small, dependency-free pipeline over one SQLite file.
 | `cli.py` | argparse front end, output-path guards, exit codes. |
 | `config.py` / `util.py` | Settings resolution; path codec, NFC names, safe-path helpers. |
 
-## Data model
+## Data model (schema version 2)
 
-`drives(drive_name PK, mount_path, volume_uuid, is_reference, walk_gen, walk_complete, totals, skipped_* , error_count)`
-`files(drive_name, rel_path UNIQUE, file_size, mtime_ns, link_key, partial_hash, full_hash, seen_gen)`
+`drives(drive_name PK, mount_path, volume_uuid, is_reference, walk_gen, walk_complete, totals, skipped_* , error_count, kind, listing_time, listing_format, is_offsite)`
+`files(drive_name, rel_path UNIQUE, file_size, mtime_ns, link_key, partial_hash, full_hash, seen_gen, etag, storage_class, md5)`
+`etag_proofs(local_drive, local_rel, local_size, local_mtime_ns, listing_drive, listing_rel, etag, result, part_size, checked_at)`
+
+- **Schema v2** is the v1 tables plus columns added by `ALTER` (every v1 row reads as `kind = 'drive'`) and
+  the `etag_proofs` table, applied in `db.connect` under the same `BEGIN IMMEDIATE` as the v1 column
+  migration. A catalog with a newer `user_version` is refused.
+- **A listing is a `drives` row with `kind = 'listing'`.** `mount_path` is the normalized location
+  `s3://bucket[/prefix]`; `volume_uuid` and `root_ino` stay NULL; `walk_complete` means the completeness
+  guards passed; `listing_time` is when the listing was taken; `listing_format` is `s3api` or `rclone`. Its
+  objects are `files` rows: `rel_path` is the key relative to the prefix, `mtime_ns` the last-modified time,
+  hashes NULL. `etag` is the S3 ETag as listed (quotes stripped, `aws` only); `md5` is the MD5 a tool
+  reported as a hash (`rclone lsjson --hash` `Hashes.MD5`, lowercase hex). `rclone lsjson` has no ETag field
+  (its item fields are `Path`, `Name`, `Size`, `ModTime`, `IsDir`, `IsBucket`, `Hashes`, `Tier`, `MimeType`,
+  `ID` and others, per `rclone lsjson --help`), so for rclone imports `etag` is NULL and `md5` is set only
+  when rclone could get one. `storage_class` is `StorageClass` (`aws`) or `Tier` (`rclone`).
+- `etag_proofs` and `is_offsite` are created here and written or read by later steps; `db.etag_proofs()`
+  returns the still-valid `match` proofs (the local size/mtime and the listing object's size and
+  ETag-or-MD5 must be unchanged).
 
 - **Generations.** Each walk bumps `walk_gen`; every file seen is upserted with `seen_gen = gen`. Only after
   a *complete* walk are rows with an older `seen_gen` deleted, except under folders the walk could not read.
@@ -38,6 +57,40 @@ A small, dependency-free pipeline over one SQLite file.
   the bytes that had the recorded size and mtime.
 - **Paths** are stored relative to the mount, `/`-separated. Names that are not valid UTF-8 are stored as
   base64 behind a `\x01b64:` marker so SQLite can hold them and they round-trip.
+
+## Listing import
+
+`import-listing` parses the whole file with `json` (keys may contain line breaks). `aws s3api
+list-objects-v2` output is an object with `Contents[]` (`Key`, `Size`, `LastModified`, `ETag`,
+`StorageClass`); `rclone lsjson -R --hash` output is a list (`IsDir` entries are skipped). Placeholder keys
+ending in `/` with size 0 are skipped and counted as folders; a `/` key with a size cannot be a placeholder
+and makes the listing incomplete. Keys must lie under the `--location` prefix and are stored relative to it.
+
+Completeness: the listing is *incomplete and untrusted* (`walk_complete = 0`, reason in `notes`) when the
+file does not parse or does not match `--format`, a `NextToken` / `NextContinuationToken` or
+`IsTruncated: true` is left over, entries cannot be read, keys lie outside the location, there are no
+objects at all, or the object count is under `SHRINK_FLOOR` of the previous import (when that had at least
+`SHRINK_MIN_ROWS`; `--allow-shrink` overrides only this last rule). Rows are replaced only by a complete
+listing; an incomplete one keeps the earlier rows (and stores its own only when there were none). The whole
+import is one `BEGIN IMMEDIATE` transaction. An incomplete listing is a `BLOCKER` in `reconcile`.
+
+Identity: a listing's location is compared as bucket plus prefix nesting (`db.locations_overlap`), never
+through `realpath`, and never against a local drive.
+
+### How each command treats the kind
+
+| command | drive | listing |
+|---|---|---|
+| `catalog` / `watch` | walks and names the volume | a listing is never a volume: its name is not reused (`catalog --name X` refuses, `watch` picks another name) |
+| `import-listing` | refuses a name used by a drive | imports; same name again only for the same location |
+| `hash`, `hash_with_references` | hashes | skipped; `hash LISTING` refuses; listing objects do not make local files hash candidates |
+| `verify` | re-walks | refuses ("re-import a newer listing instead") |
+| `reconcile` | as before | usable as subject or reference (`name_size` only); incomplete is a blocker; `--live` reports "needs a newer listing" with its age instead of stat'ing |
+| overlap checks | mount path via `realpath` / volume UUID | bucket and prefix nesting, listings only against listings |
+| `dedupe` | hashed groups | never in hashed groups; name+size hints marked; no "mount and hash" advice for them |
+| `plan` | source | refused as a source; `--dest` with a URL scheme (`s3://...`) refused |
+| `drives` / `status` | as before | kind, location, listing age, format, completeness |
+| `mark`, `forget` | work | work (`forget` touches the catalog only) |
 
 ## Staged hashing
 
@@ -51,7 +104,9 @@ Across several drives the partial stage must finish on every drive before any fu
 
 ## Evidence and coverage
 
-`matching.Evidence` is `NONE < NAME_SIZE < PROBABLE < VERIFIED`. `reconcile` takes the best evidence of any
+`matching.Evidence` is `NONE < NAME_SIZE < PROBABLE < ETAG < VERIFIED`. `ETAG` is reserved for a later
+step (a local file's recomputed S3 ETag equals a listed one); `compare()` and `ReferenceIndex` never produce it,
+so a listing match is `NAME_SIZE` at most. Nothing persists the numeric values; output uses the label. `reconcile` takes the best evidence of any
 reference file for each file on the drive and compares it with `--min-evidence` (default `verified`).
 `plan` copies everything below that bar, once per distinct (size, full hash) within a plan.
 

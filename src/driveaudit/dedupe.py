@@ -44,6 +44,7 @@ class DedupeReport:
     unhashed_candidates: int
     unhashed_bytes: int
     warnings: list[str] = field(default_factory=list)
+    listing_drives: frozenset[str] = frozenset()  # bucket listings: no hashes, never hashable
 
     @property
     def verified(self) -> list[DuplicateGroup]:
@@ -60,6 +61,7 @@ class DedupeReport:
 def find_duplicates(
     conn: sqlite3.Connection, *, min_size: int = 1, weak: bool = False
 ) -> DedupeReport:
+    listings = frozenset(d["drive_name"] for d in DB.get_drives(conn) if DB.is_listing(d))
     rows = conn.execute(
         """SELECT drive_name, rel_path, file_size, mtime_ns, partial_hash, full_hash, link_key
            FROM files WHERE file_size >= ?""",
@@ -68,9 +70,12 @@ def find_duplicates(
     by_full: dict[tuple[int, str], list[FileRec]] = defaultdict(list)
     nofull_by_partial: dict[tuple[int, str], list[FileRec]] = defaultdict(list)
     unhashed: list[FileRec] = []
+    listed: list[FileRec] = []  # bucket objects: name+size only, and not hashable from here
     for r in rows:
         f = FileRec(*tuple(r))
-        if f.full:
+        if f.drive in listings:
+            listed.append(f)
+        elif f.full:
             by_full[(f.size, f.full)].append(f)
         elif f.partial:
             nofull_by_partial[(f.size, f.partial)].append(f)
@@ -99,7 +104,7 @@ def find_duplicates(
     weak_groups: list[list[FileRec]] = []
     if weak:
         by_name: dict[tuple[int, str], list[FileRec]] = defaultdict(list)
-        for f in unhashed:
+        for f in unhashed + listed:
             by_name[(f.size, f.name)].append(f)
         weak_groups = [sorted(v, key=_sort_key) for v in by_name.values() if len(v) >= 2]
         weak_groups.sort(key=lambda g: -g[0].size * len(g))
@@ -123,10 +128,20 @@ def find_duplicates(
         f"'{a}' and '{b}' are the same or nested mount points; their 'duplicates' are the same files"
         for a, b in DB.overlapping_drives(conn)
     ]
+    if listings:
+        warnings.append(
+            "bucket listing(s) "
+            + ", ".join(f"'{n}'" for n in sorted(listings))
+            + " carry no content hashes: they never form hashed duplicate groups, and a "
+            "name+size match involving one is only a hint. Objects in a bucket are not "
+            "mounted or hashed by driveaudit"
+        )
     warnings.append(
         "catalog may be out of date: run `driveaudit verify` on a drive before acting on this list"
     )
-    return DedupeReport(groups, weak_groups, len(cand), sum(f.size for f in cand), warnings)
+    return DedupeReport(
+        groups, weak_groups, len(cand), sum(f.size for f in cand), warnings, listings
+    )
 
 
 def _sort_key(f: FileRec) -> tuple[str, str]:
@@ -177,7 +192,12 @@ def render_text(report: DedupeReport, *, limit: int = 20) -> str:
         w(f"NAME+SIZE ONLY - top {min(limit, len(report.weak_groups))}")
         w("-" * 70)
         for grp in report.weak_groups[:limit]:
-            w(f"{fmt_bytes(grp[0].size)} x {len(grp)}: {grp[0].name}")
+            hint = (
+                "  (involves a bucket listing)"
+                if any(f.drive in report.listing_drives for f in grp)
+                else ""
+            )
+            w(f"{fmt_bytes(grp[0].size)} x {len(grp)}: {grp[0].name}{hint}")
             for f in grp[:4]:
                 w(f"    {f.drive}: {display_path(f.rel)}")
     return "\n".join(out)

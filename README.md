@@ -12,6 +12,7 @@ You have a shelf of old drives and a NAS, and you want to know which of those dr
 - **Reconciles** any drive against a source of truth such as your NAS, with evidence tiers: `verified` (full SHA-256), `probable` (first + last 8 KiB only) or `name_size` (a hint). Only `verified` counts as covered unless you say otherwise.
 - **Finds duplicates** across all cataloged drives.
 - **Plans copies** for what exists only on the old drive (writes rsync lists; you run the copy), then **verifies** the finished copy, and re-checks a drive against its catalog entry before you trust it.
+- **Imports bucket listings** (a file you made with `aws s3api` or `rclone`) so a bucket can sit in the catalog beside your drives as a read-only entry. It never contacts a bucket.
 - **Never deletes.** It never deletes, moves, renames or writes to a drive, and has no delete command. Python 3.11+ standard library only; macOS and Linux (not tested on Windows).
 
 ## Quick start
@@ -115,6 +116,45 @@ driveaudit reconcile old --live                # re-stat the reference copies it
 
 Deleting is up to you. driveaudit has no delete command by design.
 
+### Bucket listings
+
+A listing is a catalog entry for a bucket, built from a file you produce yourself. driveaudit never
+contacts a bucket, holds no credentials and never uploads, deletes or writes to one; it reads the file
+and nothing else (the file is opened read-only and nothing is written next to it).
+
+```sh
+aws s3api list-objects-v2 --bucket example-bucket --prefix photos/ --output json > listing.json
+driveaudit import-listing listing.json --name example-archive --location s3://example-bucket/photos
+driveaudit reconcile usb --against example-archive      # matches are name_size, never verified
+
+rclone lsjson -R --hash remote:example-bucket/photos > listing.json     # also supported
+driveaudit import-listing listing.json --name example-archive --location s3://example-bucket/photos
+```
+
+- Both formats are parsed as one JSON document (object keys may contain line breaks). `--format auto`
+  (the default) tells them apart; `--listing-time` records when the listing was taken (default: the file's
+  modified time). `--location` is what was listed; keys are stored relative to its prefix.
+- Stored per object: key, size, last-modified time and, when listed, the ETag and storage class (`aws`) or
+  the MD5 hash and tier (`rclone`; rclone reports no ETag). Folder placeholders (keys ending in `/`, size 0)
+  and rclone directory entries are skipped, not counted as files.
+- **Matches against a listing are `name_size` only**: a listing has no content hashes, so it can hint that
+  a file is in the bucket but cannot make it `verified`. `hash`, `verify` and `plan` do not work on
+  listings (there is nothing to mount, read or copy); `reconcile --live` cannot stat a bucket, so for a
+  listing it says "needs a newer listing" and shows the listing's age. To refresh one, make a new listing
+  and import it again under the same name.
+- **A listing that may not be the whole bucket is untrusted.** A file that does not parse, a leftover
+  `NextToken` / `NextContinuationToken` / `IsTruncated: true`, keys outside `--location`, a listing with no
+  objects, or one with under half the objects of the previous import (like `catalog`, overridden with
+  `--allow-shrink`; an empty listing after a non-empty one is never accepted) is imported as **incomplete**
+  and the previous rows are kept. Incomplete is a blocker in `reconcile` and shown as INCOMPLETE in `status`. A failed listing is
+  never read as an empty bucket.
+- **Encrypted or opaque backup repositories read as unknown.** driveaudit cannot see inside restic, Borg,
+  Kopia, Arq, Duplicacy, rclone crypt or similar repositories: a listing of one shows only their
+  opaque chunks. "No match" there means *unknown*, not "not backed up".
+- Listings are identified by bucket and prefix, never by a path on disk: two listings of the same bucket
+  with equal or nested prefixes overlap (refused unless `--allow-overlap`), and a listing never overlaps a
+  local drive. Use `drives` to see each entry's kind, location, listing age and completeness.
+
 ### Cataloging drives as you plug them in
 
 ```sh
@@ -133,9 +173,10 @@ for the terminal to read removable volumes the first time.
 | command | what it does |
 |---|---|
 | `catalog PATH [--name N] [--reference] [--hash]` | walk a mounted drive (or any folder) into the catalog |
+| `import-listing FILE --name N --location s3://BUCKET[/PREFIX] [--format s3api\|rclone\|auto] [--listing-time ISO8601] [--allow-shrink]` | import a bucket listing file as a read-only catalog entry (never contacts the bucket) |
 | `hash [DRIVE]` | hash duplicate candidates on mounted drives (partial pass on all, then full) |
 | `watch` | catalog volumes as they appear |
-| `drives` / `status` | list cataloged drives, role, age, incomplete/unreadable, hashing pending |
+| `drives` / `status` | list cataloged drives and listings: kind, role, age (listing age for listings), location, incomplete/unreadable, hashing pending |
 | `mark NAME [--no-reference]` | declare (or un-declare) a drive as a source of truth |
 | `dedupe [--weak] [--format json]` | duplicate groups across and within drives, by evidence level |
 | `reconcile DRIVE [--against N] [--min-evidence probable] [--live] [--list KIND [-0]]` | what exists only on this drive |
@@ -159,7 +200,8 @@ drive you are cataloging and silently exclude its files). The config in use is p
 
 ## Safety model
 
-1. **Drives are only read.** Files are opened read-only. The only things driveaudit writes are its own
+1. **Drives and buckets are only read.** driveaudit never uploads to, deletes from or writes to a bucket and
+   holds no credentials; a bucket enters the catalog only as a listing file you made. **Drives are only read.** Files are opened read-only. The only things driveaudit writes are its own
    SQLite catalog and files you ask for with `--output` / `--export-lists`. It refuses to write those onto
    a cataloged drive or over an existing file (without `--force`), never through a symlink at the end of
    the path. A new output file is created directly with mode 0600; with `--force` a fresh 0600 file is

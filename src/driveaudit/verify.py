@@ -75,6 +75,11 @@ def verify_drive(
     A drive that disappears mid-walk raises ``DriveGone``; nothing partial is reported as OK.
     """
     row = DB.require_drive(conn, drive)
+    if DB.is_listing(row):
+        raise DB.CatalogError(
+            f"'{drive}' is a bucket listing and cannot be verified against a mount; "
+            "re-import a newer listing instead"
+        )
     mount = os.path.abspath(mount_path or row["mount_path"])
     if not os.path.isdir(mount):
         raise DB.CatalogError(f"not mounted: {mount}")

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- `import-listing`: import a bucket listing (`aws s3api list-objects-v2 --output json` or
+  `rclone lsjson -R --hash`) as a read-only catalog entry. driveaudit still never contacts a bucket,
+  holds no credentials and never writes to a drive or bucket.
+- Catalog schema 2 (migrates automatically, in place): drive `kind` (`drive` or `listing`), listing time
+  and format, an `is_offsite` flag (reserved), per-object `etag`, `storage_class` and `md5`, and an
+  `etag_proofs` table (reserved). Existing entries read as plain drives. A catalog written by this version
+  is refused by 1.0.0.
+- A listing that cannot be trusted to be the whole bucket (unparseable file, leftover pagination token,
+  keys outside the location, no objects, or under half the previous import) is stored as incomplete, keeps
+  the earlier rows, and is a blocker in `reconcile`; it is never read as an empty bucket.
+- Matches against a listing are `name_size` only. New evidence level `etag` (between `probable` and
+  `verified`) is reserved for later; nothing produces it yet.
+- `hash`, `verify`, `watch`, `reconcile --live`, overlap detection, `dedupe`, `plan`, `catalog`, `drives`
+  and `mark` understand listings: listings are never hashed, verified or treated as mounted volumes;
+  `reconcile --live` reports "needs a newer listing"; listings overlap by bucket and prefix, never by
+  disk path; `dedupe` does not ask you to mount or hash a bucket; `plan` refuses a bucket destination
+  (`--dest s3://...`) and a listing as a source.
+- Docs: encrypted or opaque backup repositories (restic, Borg, Kopia, Arq, Duplicacy, rclone crypt) read
+  as unknown, since driveaudit cannot see inside them.
+
 ## 1.0.0
 
 First release.

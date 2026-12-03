@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sqlite3
 import time
@@ -85,9 +86,20 @@ def build_plan(
     A file with a verified copy elsewhere in the *same plan* is listed once only. Files
     without a full hash are always copied (no evidence is not coverage).
     """
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", dest):
+        raise DB.CatalogError(
+            f"the destination {dest} is a URL: bucket destinations are not supported, and "
+            "driveaudit never writes to a bucket. Give a local folder"
+        )
     dest = os.path.abspath(os.path.expanduser(dest))
     for name in drives:
-        mount = DB.require_drive(conn, name)["mount_path"]
+        row = DB.require_drive(conn, name)
+        if DB.is_listing(row):
+            raise DB.CatalogError(
+                f"'{name}' is a bucket listing and cannot be a plan source: driveaudit does not "
+                "copy out of buckets. Plan from a mounted drive"
+            )
+        mount = row["mount_path"]
         if is_within(dest, mount):
             raise DB.CatalogError(
                 f"the destination {dest} is inside the source drive '{name}' ({mount}); "

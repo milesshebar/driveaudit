@@ -15,6 +15,7 @@ from .config import Settings, load_settings
 from .dedupe import find_duplicates
 from .dedupe import render_json as dedupe_json
 from .dedupe import render_text as dedupe_text
+from .listing import FORMATS, import_listing, parse_time
 from .matching import Evidence
 from .plan import (
     build_plan,
@@ -28,7 +29,7 @@ from .plan import render_text as plan_text
 from .reconcile import reconcile
 from .reconcile import render_json as reconcile_json
 from .reconcile import render_text as reconcile_text
-from .util import db_to_path, display_path, fmt_bytes, is_within, write_private
+from .util import db_to_path, display_path, fmt_bytes, is_within, printable, write_private
 from .verify import render_text as verify_text
 from .verify import verify_drive
 from .volumes import list_mounts
@@ -52,7 +53,7 @@ def _announce_config(s: Settings) -> None:
 
 
 def _protected(conn) -> list[str]:
-    return [r["mount_path"] for r in DB.get_drives(conn)]
+    return [r["mount_path"] for r in DB.get_drives(conn) if not DB.is_listing(r)]
 
 
 def _emit(text: str, args: argparse.Namespace, conn) -> None:
@@ -92,15 +93,45 @@ def cmd_catalog(args, s: Settings) -> int:
     return 0 if res.complete else 1
 
 
+def cmd_import_listing(args, s: Settings) -> int:
+    _announce_config(s)
+    listing_time = None
+    if args.listing_time:
+        listing_time = parse_time(args.listing_time)
+        if listing_time is None:
+            raise DB.CatalogError(
+                f"--listing-time must look like 2026-01-31T12:00:00Z (got {args.listing_time!r})"
+            )
+        listing_time /= 1e9
+    with DB.connect(s.db) as conn:
+        res = import_listing(
+            conn,
+            args.file,
+            name=args.name,
+            location=args.location,
+            fmt=args.format,
+            listing_time=listing_time,
+            allow_shrink=args.allow_shrink,
+            allow_overlap=args.allow_overlap,
+            reference=True if args.reference else None,
+        )
+    return 0 if res.complete else 1
+
+
 def cmd_hash(args, s: Settings) -> int:
     with DB.connect(s.db) as conn:
         targets: list[tuple[str, str]] = []
         if args.drive:
             row = DB.require_drive(conn, args.drive)
+            if DB.is_listing(row):
+                raise DB.CatalogError(
+                    f"'{args.drive}' is a bucket listing: its objects cannot be hashed from "
+                    "here. Re-import a newer listing instead"
+                )
             targets.append((args.drive, args.mount or row["mount_path"]))
         else:
             for d in DB.get_drives(conn):
-                if os.path.isdir(d["mount_path"]):
+                if not DB.is_listing(d) and os.path.isdir(d["mount_path"]):
                     targets.append((d["drive_name"], d["mount_path"]))
         if not targets:
             print("no cataloged drive is currently mounted")
@@ -165,6 +196,7 @@ def cmd_watch(args, s: Settings) -> int:
 
 def cmd_drives(args, s: Settings) -> int:
     import datetime
+    import time
 
     with DB.connect(s.db) as conn:
         rows = DB.get_drives(conn)
@@ -172,30 +204,37 @@ def cmd_drives(args, s: Settings) -> int:
             print(f"no drives cataloged yet (database: {s.db})")
             return 0
         print(f"database: {s.db}")
-        fmt = "{:<24} {:>10} {:>10}  {:<10} {:<16} {}"
-        print(fmt.format("DRIVE", "FILES", "SIZE", "ROLE", "CATALOGED", "NOTES"))
+        fmt = "{:<24} {:<8} {:>10} {:>10}  {:<10} {:<16} {}"
+        print(fmt.format("DRIVE", "KIND", "FILES", "SIZE", "ROLE", "CATALOGED", "NOTES"))
         for d in rows:
+            listing = DB.is_listing(d)
+            stamp = d["listing_time"] if listing else d["catalog_end"]
             when = (
-                datetime.datetime.fromtimestamp(d["catalog_end"]).strftime("%Y-%m-%d %H:%M")
-                if d["catalog_end"]
-                else "-"
+                datetime.datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M") if stamp else "-"
             )
-            need_partial, need_full = pending_counts(conn, d["drive_name"])
             notes = []
+            if listing:
+                notes.append(f"{d['mount_path']} ({d['listing_format'] or 'unknown format'})")
+                if d["listing_time"]:
+                    days = (time.time() - d["listing_time"]) / 86400
+                    notes.append(f"listed {days:.1f} days ago")
             if not d["walk_complete"]:
-                notes.append("INCOMPLETE")
+                notes.append("INCOMPLETE" + (f": {d['notes']}" if listing and d["notes"] else ""))
             if d["error_count"]:
                 notes.append(f"{d['error_count']} unreadable")
-            if need_partial or need_full:
-                notes.append(f"hash pending: {need_partial:,} partial, {need_full:,} full")
+            if not listing:
+                need_partial, need_full = pending_counts(conn, d["drive_name"])
+                if need_partial or need_full:
+                    notes.append(f"hash pending: {need_partial:,} partial, {need_full:,} full")
             print(
                 fmt.format(
-                    d["drive_name"],
+                    printable(d["drive_name"]),
+                    "listing" if listing else "drive",
                     f"{d['total_files']:,}",
                     fmt_bytes(d["total_bytes"]),
                     "reference" if d["is_reference"] else "-",
                     when,
-                    ", ".join(notes),
+                    printable(", ".join(notes)),
                 )
             )
     return 0
@@ -325,7 +364,7 @@ def cmd_forget(args, s: Settings) -> int:
                 )
             ans = input(
                 f"Remove '{args.drive}' ({row['total_files']:,} files) from the catalog? "
-                "The drive itself is not touched. [y/N] "
+                f"{'The bucket' if DB.is_listing(row) else 'The drive itself'} is not touched. [y/N] "
             )
             if ans.strip().lower() != "y":
                 print("cancelled")
@@ -390,6 +429,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="descend into other volumes mounted inside the tree",
     )
     c.set_defaults(func=cmd_catalog)
+
+    il = sub.add_parser(
+        "import-listing",
+        help="import a bucket listing file (read-only; nothing is fetched or uploaded)",
+        description="Import a listing you made yourself with `aws s3api list-objects-v2 "
+        "--output json` or `rclone lsjson -R --hash`. driveaudit never contacts a bucket.",
+    )
+    il.add_argument("file", help="the listing JSON file (opened read-only)")
+    il.add_argument("--name", required=True, help="catalog name for this listing")
+    il.add_argument(
+        "--location", required=True, metavar="s3://BUCKET[/PREFIX]", help="what was listed"
+    )
+    il.add_argument("--format", choices=["auto", *FORMATS], default="auto")
+    il.add_argument(
+        "--listing-time",
+        metavar="ISO8601",
+        help="when the listing was taken (default: the file's modified time)",
+    )
+    il.add_argument("--reference", action="store_true", help="mark this listing as a reference")
+    il.add_argument(
+        "--allow-shrink",
+        action="store_true",
+        help="accept a listing with far fewer objects than the previous import",
+    )
+    il.add_argument(
+        "--allow-overlap",
+        action="store_true",
+        help="allow a location overlapping an imported listing",
+    )
+    il.set_defaults(func=cmd_import_listing)
 
     h = sub.add_parser("hash", help="hash duplicate candidates on mounted drives")
     h.add_argument(

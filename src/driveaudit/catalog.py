@@ -52,6 +52,8 @@ class CatalogResult:
 
 def _same_drive(row: sqlite3.Row, volume: Volume, mount: str) -> bool:
     """Is ``volume`` at ``mount`` the drive already cataloged as ``row``?"""
+    if DB.is_listing(row):
+        return False  # a bucket listing is never a mounted volume
     old = row["volume_uuid"]
     if volume.uuid and old:
         return volume.uuid == old
@@ -69,6 +71,11 @@ def resolve_name(
     row = DB.get_drive(conn, name)
     if row is None or _same_drive(row, volume, mount or volume.mount_path):
         return name, warnings
+    if requested and DB.is_listing(row):
+        raise DB.CatalogError(
+            f"the name '{name}' is already used by the bucket listing {row['mount_path']}; "
+            "pick another --name"
+        )
     if requested:
         raise DB.CatalogError(
             f"the name '{name}' is already used by a drive that is not this one (different or "
@@ -94,8 +101,8 @@ def _refuse_overlap(
         return
     real = os.path.realpath(mount)
     for d in DB.get_drives(conn):
-        if d["drive_name"] == name:
-            continue
+        if d["drive_name"] == name or DB.is_listing(d):
+            continue  # a listing's location is a bucket, not a place on disk
         other = os.path.realpath(d["mount_path"])
         nested = (
             real == other
@@ -383,7 +390,8 @@ def _partial_candidates(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row
         """
         SELECT f.id, f.rel_path, f.file_size, f.mtime_ns FROM files f
         WHERE f.drive_name = ? AND f.partial_hash IS NULL
-          AND EXISTS (SELECT 1 FROM files g WHERE g.file_size = f.file_size AND g.id != f.id)
+          AND EXISTS (SELECT 1 FROM files g JOIN drives gd ON gd.drive_name = g.drive_name
+                      WHERE g.file_size = f.file_size AND g.id != f.id AND gd.kind = 'drive')
         ORDER BY f.file_size DESC
         """,
         (name,),
@@ -421,6 +429,11 @@ def hash_drive(
     pointing this at the wrong volume (or a drive that changed) stores nothing wrong.
     """
     drive = DB.require_drive(conn, name)
+    if DB.is_listing(drive):
+        raise DB.CatalogError(
+            f"'{name}' is a bucket listing: its objects have no content to hash here "
+            "(import a newer listing instead)"
+        )
     root = os.path.abspath(mount_path)
     if not os.path.isdir(root):
         raise DB.CatalogError(f"not mounted: {root}")
@@ -534,7 +547,12 @@ def hash_with_references(
     """
     targets = [(name, mount, False)]
     for ref in DB.get_drives(conn):
-        if ref["is_reference"] and ref["drive_name"] != name and os.path.isdir(ref["mount_path"]):
+        if (
+            ref["is_reference"]
+            and ref["drive_name"] != name
+            and not DB.is_listing(ref)
+            and os.path.isdir(ref["mount_path"])
+        ):
             targets.append((ref["drive_name"], ref["mount_path"], True))
     total = HashResult()
     for stage in ("partial", "full"):
